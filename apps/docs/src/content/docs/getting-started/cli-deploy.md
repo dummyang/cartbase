@@ -9,40 +9,24 @@ description: 使用本地命令行完整部署 CartBase，部署完成后自动�
 git clone https://github.com/shuo-huge/cartbase.git
 cd cartbase
 pnpm install
-pnpm run deploy:cloudflare
+pnpm run deploy:cloudflare -- --new-store --name my-store --check
+pnpm run deploy:cloudflare -- --new-store --name my-store
 ```
 
-## 脚本会做什么
+推荐使用 Node.js 24。请把 `my-store` 替换为未使用的 Worker 名称。第一条部署命令只检查账户并预览资源和密钥操作。第二条会构建前后台，创建独立 D1，执行迁移并连同新密钥一起部署 Worker。
 
-1. 检查 Node、Wrangler 和 Cloudflare 登录状态
-2. 查找或创建 D1 数据库
-3. 把真实 ID 写入 `wrangler.jsonc`
-4. 构建前台和后台
-5. 通过 `DB` 绑定执行远程迁移
-6. 部署 Worker
-7. 保留或生成 `APP_MASTER_KEY`
-8. 在商城未初始化时生成并刷新 `SETUP_TOKEN`
-9. 打印商城、后台和一次性安装链接
-10. 在本地交互式终端中自动打开安装页
+新店配置保存在 `wrangler.cartbase-my-store.jsonc`。请同时备份该文件和私密的 `.cartbase/deploy-my-store.json`。另开店铺时，自定义路由、R2 和其他绑定需单独配置。
 
-## 常用参数
+## 更新店铺
 
 ```bash
-pnpm run deploy:cloudflare -- --name my-store   # 指定 Worker/资源名称
-pnpm run deploy:cloudflare -- --check           # 只检查环境，不修改资源
-pnpm run deploy:cloudflare -- --no-open         # 不自动打开浏览器
+pnpm run deploy:cloudflare -- --name my-store --check
+pnpm run deploy:cloudflare -- --name my-store --no-open
 ```
 
-也可以设置环境变量 `CARTBASE_NO_OPEN=1` 关闭自动打开。
+更新 `wrangler.jsonc` 中的主店时省略 `--name`。已有密钥和自定义绑定会保留。若检查失败，请先核对账户与数据库 ID。若主密钥丢失，应从原备份恢复。直接更换主密钥会导致已有支付配置无法解密。
 
-## 重复部署
-
-脚本是幂等的：
-
-- 已存在的 D1 会复用
-- 已有的 `APP_MASTER_KEY` 会保留
-- 已初始化商城不会再生成 Setup link
-- 不会覆盖商品、订单等业务数据
+首次创建管理员之前，默认保留原安装链接。仅在未安装且链接丢失时使用 `--refresh-setup-token` 替换旧链接。
 
 ## 手动登录
 

@@ -5,7 +5,7 @@ description: 在本地运行 CartBase，修改代码并使用本地 D1 调试。
 
 ## 环境要求
 
-- Node.js 20+（CI 使用 24，`.nvmrc` 固定 22）
+- 推荐使用 Node.js 24，部署脚本和文档站需要 22.12 或更高版本
 - pnpm 10+（`packageManager` 固定 12.16.1）
 - 可选：Cloudflare 账号，用于真实部署
 

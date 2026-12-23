@@ -20,8 +20,8 @@ export async function getDashboardStats(db: Database, currency: string): Promise
          COUNT(*) AS total_orders,
          COALESCE(SUM(CASE WHEN status IN ('draft','pending_payment','awaiting_manual_payment','paid','processing') THEN 1 ELSE 0 END), 0) AS pending_orders,
          COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_orders,
-         COALESCE(SUM(CASE WHEN payment_status IN ('paid','partially_refunded','refunded') THEN total_cents - refunded_cents ELSE 0 END), 0) AS sales_total
-       FROM orders`,
+         COALESCE(SUM(CASE WHEN currency = ? AND payment_status IN ('paid','partially_refunded','refunded') THEN total_cents - refunded_cents ELSE 0 END), 0) AS sales_total
+       FROM orders`, [currency],
     ),
     db.prepare(
       `SELECT o.id, o.order_number, o.status, o.payment_status, o.total_cents, o.currency, o.email, o.created_at,
@@ -32,8 +32,8 @@ export async function getDashboardStats(db: Database, currency: string): Promise
     db.prepare(
       `SELECT oi.product_id, oi.name, SUM(oi.quantity) AS quantity, SUM(oi.total_cents) AS revenue_cents
        FROM order_items oi JOIN orders o ON o.id = oi.order_id
-       WHERE o.payment_status IN ('paid','partially_refunded')
-       GROUP BY oi.product_id, oi.name ORDER BY revenue_cents DESC LIMIT 5`,
+       WHERE o.currency = ? AND o.payment_status IN ('paid','partially_refunded')
+       GROUP BY oi.product_id, oi.name ORDER BY revenue_cents DESC LIMIT 5`, [currency],
     ),
     db.prepare("SELECT COUNT(*) AS count FROM products"),
     db.prepare("SELECT COUNT(*) AS count FROM customers"),

@@ -1,8 +1,19 @@
 import { escapeAttr, escapeHtml, formatMoney } from "@cartbase/shared";
-import type { StorefrontProduct } from "./types";
+import type { ProductData, StorefrontProduct } from "./types";
 
 export function money(cents: number, currency: string): string {
   return escapeHtml(formatMoney(cents, currency));
+}
+
+export function variantSelect({ product, variants }: ProductData, soldOut = "Sold out"): string {
+  const selected = variants.find((option) => option.stock > 0) ?? variants[0];
+  const options = variants.map((option) => {
+    const price = formatMoney(option.priceCents, product.currency);
+    const compare = option.compareAtPriceCents && option.compareAtPriceCents > option.priceCents
+      ? formatMoney(option.compareAtPriceCents, product.currency) : "";
+    return `<option value="${escapeAttr(option.id)}" data-price="${escapeAttr(price)}" data-compare="${escapeAttr(compare)}" data-stock="${option.stock}"${selected === option ? " selected" : ""}${option.stock <= 0 ? " disabled" : ""}>${escapeHtml(option.title)} — ${escapeHtml(price)}${option.stock <= 0 ? ` (${escapeHtml(soldOut)})` : ""}</option>`;
+  });
+  return `<select id="variant" data-variant-select>${options.join("")}</select>`;
 }
 
 export function productCard(product: StorefrontProduct, basePath = ""): string {

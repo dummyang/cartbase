@@ -44,7 +44,7 @@ You can also find it under **Settings → Domains & Routes**.
 
 ## What if I lose the setup link?
 
-If you lose the Setup link before creating the administrator, simply run the deployment again. The script detects that the store has not been initialised and generates and prints a new one-time link.
+Check the original deployment log. To replace a lost link before setup, add `--refresh-setup-token` to the deployment command for that store once. Remove the flag after the link is replaced.
 
 If the administrator has already been created, you do not need the Setup link; just open `/admin` and sign in.
 

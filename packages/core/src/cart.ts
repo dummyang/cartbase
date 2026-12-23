@@ -14,6 +14,8 @@ export interface CartLineView {
   productId: string;
   variantId: string | null;
   variantTitle: string | null;
+  sku: string | null;
+  optionsJson: string;
   name: string;
   slug: string;
   imageKey: string | null;
@@ -57,6 +59,11 @@ interface CartLineRow {
   manage_stock: number;
   status: string;
   currency: string;
+  cart_currency: string;
+  store_currency: string | null;
+  type: string;
+  sku: string | null;
+  options_json: string | null;
   variant_id: string | null;
   variant_title: string | null;
   variant_price: number | null;
@@ -71,6 +78,10 @@ export interface CartHandle {
   newToken?: string;
 }
 
+function currencyMismatch(): HttpError {
+  return new HttpError(409, "currency_mismatch", "The cart and product prices must match the store currency. Please contact the store.");
+}
+
 export async function getOrCreateCart(
   db: Database,
   token: string | null,
@@ -81,8 +92,15 @@ export async function getOrCreateCart(
     const cart = await db.first<CartRow>("SELECT * FROM carts WHERE token = ?", [tokenHash]);
     if (cart) {
       if (cart.currency !== currency) {
-        await db.run("UPDATE carts SET currency = ?, updated_at = ? WHERE id = ?", [currency, nowIso(), cart.id]);
+        const reset = await db.run(
+          `UPDATE carts SET currency = ?, coupon_code = NULL, shipping_rate_id = NULL, updated_at = ?
+           WHERE id = ? AND checkout_order_id IS NULL AND NOT EXISTS (SELECT 1 FROM cart_items WHERE cart_id = ?)`,
+          [currency, nowIso(), cart.id, cart.id],
+        );
+        if (!reset.meta.changes) throw currencyMismatch();
         cart.currency = currency;
+        cart.coupon_code = null;
+        cart.shipping_rate_id = null;
       }
       return { cart };
     }
@@ -114,28 +132,35 @@ export async function loadCart(
   const rows = await db.all<CartLineRow>(
     `SELECT ci.id AS item_id, ci.quantity,
             p.id AS product_id, p.slug, p.name, p.price_cents, p.stock, p.manage_stock, p.status, p.currency,
-            v.id AS variant_id, v.title AS variant_title, v.price_cents AS variant_price,
+            c.currency AS cart_currency, (SELECT upper(value) FROM store_settings WHERE key = 'store.currency') AS store_currency,
+            p.type, COALESCE(v.sku, p.sku) AS sku, v.options_json,
+            ci.variant_id, v.title AS variant_title, v.price_cents AS variant_price,
             v.stock AS variant_stock, v.active AS variant_active,
             (SELECT r2_key FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_key
      FROM cart_items ci
+     JOIN carts c ON c.id = ci.cart_id
      JOIN products p ON p.id = ci.product_id
-     LEFT JOIN product_variants v ON v.id = ci.variant_id
+     LEFT JOIN product_variants v ON v.id = ci.variant_id AND v.product_id = p.id
      WHERE ci.cart_id = ?
      ORDER BY ci.created_at, ci.id`,
     [cart.id],
   );
 
   const lines: CartLineView[] = rows.map((row) => {
+    if (row.currency !== cart.currency || row.cart_currency !== cart.currency ||
+        (row.store_currency && row.store_currency !== cart.currency)) throw currencyMismatch();
     const unitPrice = row.variant_id !== null ? (row.variant_price ?? row.price_cents) : row.price_cents;
     const stock = row.variant_id !== null ? (row.variant_stock ?? 0) : (row.manage_stock ? row.stock : MAX_LINE_QUANTITY);
     const available = row.status === "active" &&
-      (row.variant_id === null || row.variant_active === 1) &&
-      (row.manage_stock === 0 || stock >= row.quantity);
+      (row.variant_id === null ? row.type !== "variable" : row.variant_active === 1) &&
+      stock >= row.quantity;
     return {
       itemId: row.item_id,
       productId: row.product_id,
       variantId: row.variant_id,
       variantTitle: row.variant_title,
+      sku: row.sku,
+      optionsJson: row.options_json ?? "{}",
       name: row.name,
       slug: row.slug,
       imageKey: row.image_key,
@@ -229,12 +254,20 @@ export async function addCartItem(
   input: { productId: string; variantId?: string | null; quantity: number },
 ): Promise<void> {
   const quantity = Math.max(1, Math.min(MAX_LINE_QUANTITY, Math.trunc(input.quantity)));
-  const product = await db.first<{ id: string; stock: number; manage_stock: number; status: string }>(
-    "SELECT id, stock, manage_stock, status FROM products WHERE id = ?",
+  const product = await db.first<{ stock: number; manage_stock: number; status: string; type: string; currency: string; store_currency: string | null }>(
+    `SELECT stock, manage_stock, status, type, currency,
+            (SELECT upper(value) FROM store_settings WHERE key = 'store.currency') AS store_currency
+     FROM products WHERE id = ?`,
     [input.productId],
   );
   if (!product || product.status !== "active") {
     throw new HttpError(404, "product_not_found", "This product is not available.");
+  }
+  if (product.currency !== cart.currency || (product.store_currency && product.store_currency !== cart.currency)) {
+    throw currencyMismatch();
+  }
+  if (product.type === "variable" && !input.variantId) {
+    throw new HttpError(400, "variant_required", "Choose a product option first.");
   }
 
   let available = product.manage_stock ? product.stock : MAX_LINE_QUANTITY;
@@ -283,15 +316,17 @@ export async function updateCartItem(
     await db.run("DELETE FROM cart_items WHERE id = ?", [itemId]);
     return;
   }
-  const product = await db.first<{ stock: number; manage_stock: number }>(
-    "SELECT stock, manage_stock FROM products WHERE id = ?",
+  const product = await db.first<{ stock: number; manage_stock: number; currency: string }>(
+    "SELECT stock, manage_stock, currency FROM products WHERE id = ?",
     [item.product_id],
   );
-  let available = product?.manage_stock ? (product?.stock ?? 0) : MAX_LINE_QUANTITY;
+  if (product?.currency !== cart.currency) throw currencyMismatch();
+  let available = product.manage_stock ? product.stock : MAX_LINE_QUANTITY;
   if (item.variant_id) {
     const variant = await db.first<{ stock: number }>("SELECT stock FROM product_variants WHERE id = ?", [item.variant_id]);
     available = variant?.stock ?? 0;
   }
+  if (available <= 0) throw new HttpError(409, "out_of_stock", "This item is out of stock.");
   const next = Math.min(available, Math.max(1, Math.trunc(quantity)));
   await db.run("UPDATE cart_items SET quantity = ?, updated_at = ? WHERE id = ?", [next, nowIso(), itemId]);
 }

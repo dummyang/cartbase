@@ -210,9 +210,11 @@ export interface OrderRow {
   cancelled_at: string | null;
   restocked_at: string | null;
   restock_token: string | null;
+  payment_check_after: string | null;
 }
 
 export interface OrderItemRow {
+  variant_title: string | null;
   id: string;
   order_id: string;
   product_id: string | null;

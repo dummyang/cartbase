@@ -56,7 +56,7 @@ export interface HomeData {
 export interface ProductData {
   product: StorefrontProduct;
   images: Array<{ url: string; alt: string }>;
-  variants: Array<{ id: string; title: string; priceCents: number; stock: number }>;
+  variants: Array<{ id: string; title: string; priceCents: number; compareAtPriceCents?: number | null; stock: number }>;
   related: StorefrontProduct[];
   descriptionHtml: string;
   canonicalUrl: string;

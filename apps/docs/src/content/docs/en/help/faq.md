@@ -13,7 +13,7 @@ One-click deploy runs in the Cloudflare cloud and does not automatically open a 
 
 ## Lost the setup link
 
-If you have not created an administrator yet, redeploy once; the script generates a new setup link.
+Before the first administrator is created, check the original deployment log. To replace a lost link, add `--refresh-setup-token` to the deployment command for that store.
 
 If setup is already complete, go directly to `/admin`.
 

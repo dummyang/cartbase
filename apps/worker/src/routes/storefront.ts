@@ -18,7 +18,7 @@ import {
 } from "@cartbase/core";
 import { renderDocument } from "@cartbase/core";
 import { loadManualSettings, renderManualInstructions } from "@cartbase/plugin-manual-payment";
-import { escapeHtml, formatDate, formatMoney, HttpError, newId, nowIso } from "@cartbase/shared";
+import { escapeHtml, formatDate, formatMoney, HttpError } from "@cartbase/shared";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import type { AppContext } from "../env";
@@ -33,7 +33,7 @@ import {
 } from "../lib";
 import { resolvePaymentPlugin } from "../payment-plugin-resolver";
 import { notifyOrderEvent } from "../email";
-import { orderSnapshot, retryPayment } from "./payments";
+import { orderSnapshot, recordProviderCheckout, retryPayment } from "./payments";
 
 export const storefrontRoutes = new Hono<AppContext>();
 
@@ -233,21 +233,8 @@ storefrontRoutes.post("/checkout", async (c) => {
           config: paymentConfig,
           request: c.req.raw,
         });
-        if (result.type === "redirect") {
-          const now = nowIso();
-          await runtime.db.run(
-            `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
-               provider_status, metadata_json, created_at, updated_at, paid_at)
-             VALUES (?, ?, ?, ?, 'pending', ?, ?, 'checkout_created', '{}', ?, ?, NULL)`,
-            [
-              newId("txn"), created.order.id, paymentMethod, result.providerTransactionId ?? null,
-              created.order.total_cents, created.order.currency, now, now,
-            ],
-          );
-          redirectUrl = result.url;
-        } else {
-          redirectUrl = `${created.redirectUrl}?payment=pending`;
-        }
+        await recordProviderCheckout(runtime.db, created.order.id, paymentMethod, runtime.origin, result);
+        redirectUrl = result.type === "redirect" ? result.url : `${created.redirectUrl}?payment=pending`;
       } catch (providerError) {
         console.error(JSON.stringify({
           level: "error",
@@ -277,7 +264,9 @@ storefrontRoutes.get("/orders/:token", async (c) => {
     const { storefront } = await storefrontFor(c);
     return sendPage(c, storefront.notFound(), runtime);
   }
-  const manualSettings = detail.order.payment_method === "manual"
+  const manualSettings = detail.order.payment_method === "manual" &&
+      ["awaiting_manual_payment", "pending_payment"].includes(detail.order.status) &&
+      detail.order.payment_status === "pending"
     ? await loadManualSettings(runtime.db)
     : null;
   const body = await orderConfirmationBody(detail, runtime, manualSettings, c.req.query("payment") ?? null);
@@ -385,20 +374,22 @@ async function orderConfirmationBody(
   const emailsEnabled = await isEmailNotificationsEnabled(runtime.db);
   const items = detail.items.map((item) => `
     <div class="cc-order-line">
-      <span>${escapeHtml(item.name)} × ${item.quantity}</span>
+      <span>${escapeHtml([item.name, item.variant_title].filter(Boolean).join(" · "))} × ${item.quantity}</span>
       <span>${formatMoney(item.total_cents, order.currency)}</span>
     </div>`).join("");
-  const manual = manualSettings && order.payment_method === "manual" && order.payment_status === "pending"
+  const cancelled = order.status === "cancelled";
+  const manual = manualSettings
     ? renderManualInstructions(manualSettings, order.currency, order.total_cents)
     : "";
-  const paymentNotice = paymentQuery === "success"
+  const canRetry = order.payment_method !== "manual" && isOrderPayable(order) && paymentQuery !== "pending";
+  const paymentNotice = !cancelled && paymentQuery && order.payment_status === "paid"
     ? `<div class="cc-notice cc-notice--success">Payment received. Thank you!</div>`
-    : paymentQuery === "failed" || paymentQuery === "error"
-      ? `<div class="cc-notice cc-notice--error">The payment could not be completed. Your order is saved — you can try again below.</div>`
-      : paymentQuery === "pending"
-        ? `<div class="cc-notice">Payment is pending confirmation from the provider.</div>`
+    : order.status === "pending_payment" && (order.payment_status === "pending" || paymentQuery === "pending")
+      ? `<div class="cc-notice">Payment is pending confirmation from the provider.</div>`
+      : canRetry && (paymentQuery === "failed" || paymentQuery === "error")
+        ? `<div class="cc-notice cc-notice--error">The payment could not be completed. Your order is saved. You can try again below.</div>`
         : "";
-  const retryForm = order.payment_method !== "manual" && order.payment_status !== "paid" && isOrderPayable(order)
+  const retryForm = canRetry
     ? `<form method="post" action="${escapeHtml(runtime.path)}/pay" style="margin-top:14px">
          <button class="cc-button cc-button--block" type="submit">Retry payment</button>
        </form>`
@@ -416,8 +407,8 @@ async function orderConfirmationBody(
     <nav class="cc-nav"><a href="/products">Shop</a><a href="/cart">Cart</a></nav>
   </div></header>
   <main class="cc-section"><div class="cc-container" style="max-width:820px">
-    <p class="cc-muted" style="font-size:.8rem;letter-spacing:.12em;text-transform:uppercase">Order confirmed</p>
-    <h1 style="font-size:clamp(2rem,5vw,3rem)">Thank you${address ? `, ${escapeHtml(address.name.split(" ")[0]!)}` : ""}.</h1>
+    <p class="cc-muted" style="font-size:.8rem;letter-spacing:.12em;text-transform:uppercase">${cancelled ? "Order details" : "Order confirmed"}</p>
+    <h1 style="font-size:clamp(2rem,5vw,3rem)">${cancelled ? "Order cancelled" : `Thank you${address ? `, ${escapeHtml(address.name.split(" ")[0]!)}` : ""}.`}</h1>
     <p class="cc-muted">Order ${escapeHtml(order.order_number)} was placed on ${escapeHtml(formatDate(order.created_at))}.</p>
     <div class="cc-notice">
       <strong>Status:</strong> ${escapeHtml(order.status.replace(/_/g, " "))} ·

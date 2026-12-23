@@ -12,6 +12,7 @@ export const EMAIL_PLUGIN_ID = "email-notifications";
 export type OrderEmailEvent =
   | "order.placed"
   | "payment.confirmed"
+  | "payment.review_required"
   | "order.shipped"
   | "order.cancelled"
   | "order.refunded";
@@ -73,12 +74,16 @@ function summaryText(order: OrderRow, tax: ReturnType<typeof parseOrderTax>): st
 
 function itemsHtml(items: OrderItemRow[], currency: string): string {
   return items.map((item) => (
-    `<tr><td>${escapeHtml(item.name)} × ${item.quantity}</td><td align="right">${money(item.total_cents, currency)}</td></tr>`
+    `<tr><td>${escapeHtml(itemLabel(item))} × ${item.quantity}</td><td align="right">${money(item.total_cents, currency)}</td></tr>`
   )).join("");
 }
 
 function itemsText(items: OrderItemRow[], currency: string): string {
-  return items.map((item) => `${item.name} x ${item.quantity}: ${formatMoney(item.total_cents, currency)}`).join("\n");
+  return items.map((item) => `${itemLabel(item)} x ${item.quantity}: ${formatMoney(item.total_cents, currency)}`).join("\n");
+}
+
+function itemLabel(item: OrderItemRow): string {
+  return [item.name, item.variant_title, item.sku].filter(Boolean).join(" · ");
 }
 
 function addressHtml(address: OrderAddressRow | undefined): string {
@@ -106,6 +111,8 @@ function subjectFor(event: OrderEmailEvent, order: OrderRow, role: "customer" | 
       return role === "store" ? `New order ${order.order_number}` : `Order ${order.order_number} received`;
     case "payment.confirmed":
       return `${prefix}Payment received for order ${order.order_number}`;
+    case "payment.review_required":
+      return `Review payment for order ${order.order_number}`;
     case "order.shipped":
       return `${prefix}Order ${order.order_number} shipped`;
     case "order.cancelled":
@@ -122,16 +129,18 @@ function renderEmail(
   items: OrderItemRow[],
   shippingAddress: OrderAddressRow | undefined,
   storeName: string,
-  privateUrl: string,
+  orderUrl: string,
   options: EnqueueEmailOptions,
 ): RenderedEmail {
   const tax = parseOrderTax(order.metadata_json);
   const heading = subjectFor(event, order, role);
+  const linkText = role === "store" ? "View order in admin" : "View your order";
   const intro: Record<OrderEmailEvent, string> = {
     "order.placed": order.payment_method === "manual"
       ? "We received your order. Complete the payment using the instructions below."
       : "We received your order. We will email you again when payment is confirmed.",
     "payment.confirmed": "Your payment has been confirmed. We are preparing your order.",
+    "payment.review_required": "A payment arrived for an order that could no longer accept it. Check the transaction with the provider and decide whether to refund or arrange fulfilment. Inventory has not changed.",
     "order.shipped": order.tracking_number
       ? `Your order has shipped. Tracking: ${order.tracking_number}${order.tracking_url ? ` (${order.tracking_url})` : ""}.`
       : "Your order has shipped.",
@@ -160,7 +169,7 @@ function renderEmail(
   ${addressHtml(shippingAddress)}
   ${trackingHtml}
   ${manualHtml}
-  <p><a href="${escapeHtml(privateUrl)}">View your order</a></p>
+  <p><a href="${escapeHtml(orderUrl)}">${linkText}</a></p>
   <p style="color:#6b7280;font-size:13px">${escapeHtml(storeName)}</p>
 </body></html>`;
   const text = [
@@ -179,7 +188,7 @@ function renderEmail(
     order.tracking_number ? `Tracking: ${order.tracking_number}${order.tracking_url ? ` (${order.tracking_url})` : ""}` : "",
     options.manualInstructionsHtml ? "Payment instructions are available in the HTML version of this email." : "",
     "",
-    `View your order: ${privateUrl}`,
+    `${linkText}: ${orderUrl}`,
     "",
     storeName,
   ].filter((line) => line !== undefined).join("\n");
@@ -197,8 +206,10 @@ export async function enqueueOrderEventEmails(
   const detail = await getOrderDetail(db, orderId);
   if (!detail) return 0;
   const { order, items, addresses } = detail;
-  const token = await createOrderAccessToken(options.masterKey, order.id);
-  const privateUrl = `${options.origin.replace(/\/$/, "")}/orders/${token}`;
+  const storeOnly = event === "payment.review_required";
+  const origin = options.origin.replace(/\/$/, "");
+  const adminUrl = `${origin}/admin/orders/${encodeURIComponent(order.id)}`;
+  const customerUrl = storeOnly ? "" : `${origin}/orders/${await createOrderAccessToken(options.masterKey, order.id)}`;
   const storeName = (await getSetting(db, SETTING_KEYS.storeName, "CartBase")) || "CartBase";
   const storeEmail = (await getSetting(db, SETTING_KEYS.storeEmail, "")).trim();
   const notifyAdminRow = await db.first<{ value: string }>(
@@ -208,17 +219,17 @@ export async function enqueueOrderEventEmails(
   const notifyAdmin = notifyAdminRow?.value !== "0";
   const shippingAddress = addresses.find((address) => address.type === "shipping");
 
-  const recipients: Array<{ email: string; role: "customer" | "store" }> = [
-    { email: order.email, role: "customer" },
-  ];
-  if (storeEmail && notifyAdmin && storeEmail.toLowerCase() !== order.email.toLowerCase()) {
+  const recipients: Array<{ email: string; role: "customer" | "store" }> = [];
+  if (!storeOnly) recipients.push({ email: order.email, role: "customer" });
+  if (storeEmail && notifyAdmin && (storeOnly || storeEmail.toLowerCase() !== order.email.toLowerCase())) {
     recipients.push({ email: storeEmail, role: "store" });
   }
 
   const now = nowIso();
   const statements = recipients.map((recipient) => {
     const rendered = renderEmail(
-      event, recipient.role, order, items, shippingAddress, storeName, privateUrl, options,
+      event, recipient.role, order, items, shippingAddress, storeName,
+      recipient.role === "store" ? adminUrl : customerUrl, options,
     );
     return db.prepare(
       `INSERT INTO email_outbox (id, event, order_id, recipient, recipient_role, subject, html_body, text_body,

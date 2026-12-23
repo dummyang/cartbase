@@ -91,6 +91,28 @@ function amountCents(value: unknown, currency: string): number {
   }
 }
 
+/** CartBase requests one purchase unit and one capture. The order status alone
+ * does not say whether that capture succeeded, is pending, or was declined. */
+function captureStatus(body: Record<string, unknown>): PaymentStatus {
+  const units = body.purchase_units as Array<{
+    payments?: { captures?: Array<{
+      id?: string; status?: string; amount?: { value?: string; currency_code?: string };
+    }> };
+  }> | undefined;
+  const captures = units?.length === 1 ? units[0]?.payments?.captures : undefined;
+  const capture = captures?.length === 1 ? captures[0] : undefined;
+  const currency = capture?.amount?.currency_code?.toUpperCase() ?? "";
+  const amount = capture?.amount?.value;
+  const complete = body.status === "COMPLETED" && capture?.status === "COMPLETED";
+  return {
+    paid: complete && !!capture.id && !!currency && amount !== undefined,
+    status: capture?.status ?? String(body.status ?? "unknown"),
+    providerTransactionId: capture?.id ?? null,
+    amountCents: amount === undefined ? 0 : parseMoneyInput(amount, currency),
+    currency,
+  };
+}
+
 class PayPalPaymentPlugin implements PaymentPlugin {
   manifest = manifest;
 
@@ -143,21 +165,13 @@ class PayPalPaymentPlugin implements PaymentPlugin {
         requestId: `capture-${order.id}`,
         body: {},
       });
-      if (body.status !== "COMPLETED") {
-        return { ok: false, message: `PayPal capture status: ${String(body.status)}` };
-      }
-      const units = body.purchase_units as Array<Record<string, unknown>> | undefined;
-      const payments = units?.[0]?.payments as { captures?: Array<Record<string, unknown>> } | undefined;
-      const capture = payments?.captures?.[0];
-      if (!capture) return { ok: false, message: "PayPal capture did not return a capture record." };
-      const amount = (capture.amount ?? {}) as { value?: string; currency_code?: string };
-      const currency = String(amount.currency_code ?? order.currency).toUpperCase();
-      const cents = amountCents(amount.value, currency);
+      const result = captureStatus(body);
       return {
-        ok: true,
-        providerTransactionId: typeof capture.id === "string" ? capture.id : undefined,
-        amountCents: cents,
-        currency,
+        ok: result.paid,
+        declined: ["DECLINED", "DENIED", "FAILED"].includes(result.status),
+        providerTransactionId: result.providerTransactionId ?? undefined,
+        amountCents: result.amountCents,
+        currency: result.currency,
       };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : "PayPal capture failed." };
@@ -246,6 +260,7 @@ class PayPalPaymentPlugin implements PaymentPlugin {
         amountCents: unit ? amountCents(unit.value, String(unit.currency_code ?? "USD")) : 0,
         currency: String(unit?.currency_code ?? "USD").toUpperCase(),
         rawType,
+        statusDetail: "ignored",
       };
     }
     return {
@@ -257,20 +272,13 @@ class PayPalPaymentPlugin implements PaymentPlugin {
       amountCents: cents,
       currency,
       rawType,
+      statusDetail: rawType === "PAYMENT.CAPTURE.PENDING" ? "pending" : "ignored",
     };
   }
 
   async getPaymentStatus(providerOrderId: string, config: PaymentConfig): Promise<PaymentStatus> {
     const body = await paypalRequest(config, `/v2/checkout/orders/${encodeURIComponent(providerOrderId)}`);
-    const units = body.purchase_units as Array<{ amount?: { value?: string; currency_code?: string } }> | undefined;
-    const unit = units?.[0]?.amount;
-    const currency = String(unit?.currency_code ?? "USD").toUpperCase();
-    return {
-      paid: body.status === "COMPLETED",
-      status: String(body.status ?? "unknown"),
-      amountCents: unit ? amountCents(unit.value, currency) : 0,
-      currency,
-    };
+    return captureStatus(body);
   }
 
   async refund(input: RefundInput): Promise<RefundResult> {

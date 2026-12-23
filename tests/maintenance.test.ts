@@ -47,7 +47,7 @@ describe("scheduled order maintenance", () => {
     expect(order).toBeTruthy();
     // Simulate an online order abandoned for two hours.
     await database().run(
-      "UPDATE orders SET status = 'pending_payment', payment_status = 'unpaid', created_at = ? WHERE id = ?",
+      "UPDATE orders SET status = 'pending_payment', payment_status = 'unpaid', payment_method = 'stripe', created_at = ? WHERE id = ?",
       [new Date(Date.now() - 2 * 60 * 60_000).toISOString(), order!.id],
     );
     const couponBefore = await database().first<{ used_count: number }>(
@@ -106,7 +106,7 @@ describe("scheduled order maintenance", () => {
       [`scheduled-expire-${suffix}@example.com`],
     );
     await database().run(
-      "UPDATE orders SET status = 'pending_payment', payment_status = 'unpaid', created_at = ? WHERE id = ?",
+      "UPDATE orders SET status = 'pending_payment', payment_status = 'unpaid', payment_method = 'stripe', created_at = ? WHERE id = ?",
       [new Date(Date.now() - 2 * 60 * 60_000).toISOString(), order!.id],
     );
 
@@ -115,6 +115,24 @@ describe("scheduled order maintenance", () => {
     expect(summary.email.skipped).toBe(true);
     const after = await database().first<{ status: string }>("SELECT status FROM orders WHERE id = ?", [order!.id]);
     expect(after?.status).toBe("cancelled");
+  });
+
+  it("bounds work on a backlog and handles the rest on the next run without duplicate audits", async () => {
+    const db = database();
+    const old = new Date(Date.now() - 7_200_000).toISOString();
+    await db.run(
+      `INSERT INTO orders (id, order_number, status, payment_status, payment_method, email, currency, created_at, updated_at)
+       SELECT 'backlog-' || value, 'batch-' || value, 'pending_payment', 'unpaid', 'stripe', 'cron@example.com', 'USD', ?, ?
+       FROM json_each(?)`,
+      [old, old, JSON.stringify(Array.from({ length: 19 }, (_, index) => index))],
+    );
+    const run = () => runScheduledTasks(env as unknown as Parameters<typeof runScheduledTasks>[0]);
+    expect((await run()).orders).toEqual({ expired: 16, failed: 0 });
+    expect((await run()).orders).toEqual({ expired: 3, failed: 0 });
+    expect((await run()).orders).toEqual({ expired: 0, failed: 0 });
+    expect(await db.first(
+      "SELECT COUNT(*) AS n, COUNT(DISTINCT entity_id) AS orders FROM audit_logs WHERE action = 'order.expired' AND entity_id LIKE 'backlog-%'",
+    )).toEqual({ n: 19, orders: 19 });
   });
 
   it("does not expire a manual payment order", async () => {

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Recheck payment status before expiring an order. Align Stripe Checkout with the order deadline and flag late captures for merchant review.
+- Prevent duplicate stock credits across returns and cancellations. Returns require a shipped or completed order.
+- Protect currency-dependent prices, keep variant details on new orders and calculate customer net spending separately per currency.
+- Use one ledger entry for manual payment confirmation from either admin action.
+- Preserve deployment bindings and secrets. Use `--new-store --name <unused-name>` for a separate store and omit `--new-store` when updating it.
+
+Apply [migration 0012](migrations/0012_commerce_integrity.sql) before updating the Worker. See the [upgrade notes](docs/DEPLOYMENT.md#6-updating).
+
 ## 0.5.2 — 2026-11-18
 
 ### Added

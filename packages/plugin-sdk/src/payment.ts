@@ -6,6 +6,8 @@ export interface ValidationResult {
 export interface PaymentOrderSnapshot {
   id: string;
   orderNumber: string;
+  /** Checkout deadline in Unix seconds. Shared across payment retries. */
+  expiresAt?: number;
   currency: string;
   totalCents: number;
   email: string;
@@ -66,6 +68,8 @@ export interface CaptureInput {
 
 export interface CaptureResult {
   ok: boolean;
+  /** Only true on a definitive provider rejection. Unknown results must not be retried as new payments. */
+  declined?: boolean;
   providerTransactionId?: string;
   amountCents?: number;
   currency?: string;
@@ -77,6 +81,8 @@ export interface PaymentConfig {
 }
 
 export interface PaymentStatus {
+  providerTransactionId?: string | null;
+  checkoutUrl?: string | null;
   paid: boolean;
   status: string;
   amountCents: number;

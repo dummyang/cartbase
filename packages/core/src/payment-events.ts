@@ -11,6 +11,7 @@ export interface PaymentEventOutcome {
   result: PaymentEventResult;
   orderId: string | null;
   message?: string;
+  reviewRequired?: boolean;
 }
 
 /**
@@ -33,6 +34,10 @@ export async function processPaymentEvent(
   const order = await resolveOrder(db, pluginId, event);
   if (!order) {
     return { result: "ignored", orderId: null, message: "No matching order for this payment event." };
+  }
+
+  if (order.payment_method !== pluginId) {
+    return { result: "mismatch", orderId: order.id, message: "The provider does not match this order." };
   }
 
   const eventKey = event.eventId.slice(0, 200);
@@ -97,7 +102,8 @@ export async function processPaymentEvent(
   ): Promise<PaymentEventOutcome> => {
     statements.push(processedStatement(detail));
     try {
-      await db.batch(statements);
+      const results = await db.batch(statements);
+      if (!results.at(-1)?.meta.changes) return { result: "duplicate", orderId: order.id };
     } catch (error) {
       // A concurrent delivery may have won the race. If it also marked the
       // event processed, this delivery is a duplicate rather than a failure.
@@ -116,75 +122,117 @@ export async function processPaymentEvent(
         event.currency.toUpperCase() !== order.currency.toUpperCase()) {
       return finish("amount_mismatch", "mismatch", "The provider amount does not match the order total.");
     }
-    if (["cancelled", "refunded"].includes(order.status) ||
-        ["refunded", "partially_refunded"].includes(order.payment_status) ||
-        order.refunded_cents > 0) {
-      return finish("order_closed", "closed", "The order is no longer payable.");
-    }
-
     const transaction = await findTransaction(db, pluginId, event, order.id);
-    const statements: D1PreparedStatement[] = [];
-    if (transaction) {
-      statements.push(db.prepare(
-        `UPDATE payment_transactions SET status = 'succeeded', provider_status = ?, paid_at = ?, updated_at = ?,
-           metadata_json = ? WHERE id = ?`,
+    if (transaction && transaction.order_id !== order.id) {
+      return finish("provider_mismatch", "mismatch", "The provider transaction belongs to a different order.");
+    }
+    if (transaction?.status === "succeeded" && order.refunded_cents > 0) {
+      return finish("order_closed", "closed", "This payment has already been refunded in part or in full.");
+    }
+    const providerId = transaction?.provider_id ?? event.providerOrderId ?? event.providerTransactionId ?? null;
+    const transactionId = transaction?.id ?? newId("txn");
+    const auditId = newId("aud");
+    const metadata = JSON.stringify({
+      providerTransactionId: event.providerTransactionId,
+      providerOrderId: event.providerOrderId,
+    });
+
+    // The audit row is the claim. Decide whether to fulfil or reconcile against
+    // the current order inside the same transaction as the ledger and event.
+    // A duplicate delivery (including a different event for the same capture)
+    // cannot create another claim or send another confirmation.
+    const [claim, , , marker] = await db.batch([
+      db.prepare(
+        `INSERT INTO audit_logs (id, action, entity_type, entity_id, details_json, created_at)
+         SELECT ?, CASE WHEN EXISTS (
+                    SELECT 1 FROM payment_transactions t WHERE t.plugin_id = ?
+                      AND t.provider_id = ? AND t.order_id <> orders.id
+                  ) OR EXISTS (
+                    SELECT 1 FROM payment_transactions t WHERE t.plugin_id = ?
+                      AND t.status IN ('succeeded', 'requires_review') AND json_valid(t.metadata_json)
+                      AND json_extract(t.metadata_json, '$.providerTransactionId') = ? AND t.order_id <> orders.id
+                  ) THEN 'payment.mismatch'
+                  WHEN status IN ('draft','pending_payment')
+                    AND payment_status IN ('unpaid','failed','pending')
+                    AND paid_at IS NULL AND refunded_cents = 0 AND restocked_at IS NULL
+                  THEN 'payment.received' ELSE 'payment.review_required' END,
+                'order', id, ?, ?
+         FROM orders WHERE id = ? AND payment_method = ?
+           AND EXISTS (SELECT 1 FROM payment_events WHERE plugin_id = ? AND event_id = ? AND processed_at IS NULL)
+           AND NOT EXISTS (
+             SELECT 1 FROM payment_transactions t WHERE t.order_id = orders.id AND t.plugin_id = ?
+               AND t.status NOT IN ('pending', 'failed')
+               AND (t.id = ? OR t.provider_id IS ? OR json_extract(t.metadata_json, '$.providerTransactionId') = ?)
+           )
+         RETURNING action`,
         [
-          event.rawType.slice(0, 120),
-          now,
-          now,
-          JSON.stringify({ providerTransactionId: event.providerTransactionId, providerOrderId: event.providerOrderId }),
-          transaction.id,
+          auditId, pluginId, providerId, pluginId, event.providerTransactionId ?? null,
+          JSON.stringify({ plugin: pluginId, eventId: event.eventId, amountCents: event.amountCents }),
+          now, order.id, pluginId, pluginId, eventKey, pluginId, transactionId, providerId, event.providerTransactionId ?? null,
         ],
-      ));
-    } else {
-      statements.push(db.prepare(
+      ),
+      db.prepare(
         `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
            provider_status, metadata_json, created_at, updated_at, paid_at)
-         VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          newId("txn"), order.id, pluginId, event.providerTransactionId ?? event.providerOrderId ?? null,
-          event.amountCents, order.currency, event.rawType.slice(0, 120),
-          JSON.stringify({ providerTransactionId: event.providerTransactionId, providerOrderId: event.providerOrderId }),
-          now, now, now,
-        ],
-      ));
+         SELECT ?, ?, ?, ?, CASE WHEN action = 'payment.received' THEN 'succeeded' ELSE 'requires_review' END,
+                ?, ?, ?, ?, ?, ?, ? FROM audit_logs WHERE id = ? AND action IN ('payment.received','payment.review_required')
+         ON CONFLICT DO UPDATE SET status = excluded.status, provider_status = excluded.provider_status,
+           paid_at = excluded.paid_at, updated_at = excluded.updated_at, metadata_json = excluded.metadata_json
+         WHERE payment_transactions.order_id = excluded.order_id AND payment_transactions.status IN ('pending', 'failed')`,
+        [transactionId, order.id, pluginId, providerId, event.amountCents, order.currency,
+          event.rawType.slice(0, 120), metadata, now, now, now, auditId],
+      ),
+      db.prepare(
+        `UPDATE orders SET payment_status = 'paid', status = 'paid', paid_at = ?, updated_at = ?
+         WHERE id = ? AND EXISTS (SELECT 1 FROM audit_logs WHERE id = ? AND action = 'payment.received')`,
+        [now, now, order.id, auditId],
+      ),
+      db.prepare(
+        `UPDATE payment_events SET processed_at = ?, payload_json = CASE
+           (SELECT action FROM audit_logs WHERE id = ?)
+           WHEN 'payment.received' THEN ?
+           WHEN 'payment.review_required' THEN ?
+            WHEN 'payment.mismatch' THEN ?
+           ELSE ? END
+         WHERE plugin_id = ? AND event_id = ? AND processed_at IS NULL`,
+        [now, auditId, ...["processed", "review_required", "provider_mismatch", "duplicate"].map((result) =>
+          JSON.stringify({ ...event, result }).slice(0, 20_000)), pluginId, eventKey],
+      ),
+    ]);
+    const action = (claim?.results[0] as { action?: string } | undefined)?.action;
+    if (!action || !marker?.meta.changes) return { result: "duplicate", orderId: order.id };
+    if (action === "payment.mismatch") {
+      return { result: "mismatch", orderId: order.id, message: "The provider transaction belongs to a different order." };
     }
-    statements.push(db.prepare(
-      `UPDATE orders SET payment_status = 'paid', status = 'paid', paid_at = ?, updated_at = ?
-       WHERE id = ?
-         AND payment_status NOT IN ('paid', 'partially_refunded', 'refunded')
-         AND refunded_cents = 0
-         AND status NOT IN ('cancelled', 'refunded')`,
-      [now, now, order.id],
-    ));
-    statements.push(auditLogStatement(db, {
-      adminId: null,
-      action: "payment.received",
-      entityType: "order",
-      entityId: order.id,
-      details: { plugin: pluginId, eventId: event.eventId, amountCents: event.amountCents },
-    }));
-    return finalize(statements, "processed");
+    if (action === "payment.review_required") {
+      return { result: "closed", orderId: order.id, reviewRequired: true, message: "Review this payment with the provider." };
+    }
+    return { result: "processed", orderId: order.id };
   }
 
   if (event.type === "payment.failed") {
     const transaction = await findTransaction(db, pluginId, event, order.id);
+    if (transaction && transaction.order_id !== order.id) {
+      return finish("provider_mismatch", "mismatch", "The provider transaction belongs to a different order.");
+    }
     const statements: D1PreparedStatement[] = [
       ...(transaction ? [db.prepare(
-        "UPDATE payment_transactions SET status = 'failed', provider_status = ?, updated_at = ? WHERE id = ?",
+        "UPDATE payment_transactions SET status = 'failed', provider_status = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
         [event.rawType.slice(0, 120), now, transaction.id],
       )] : []),
       db.prepare(
-        "UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ? AND payment_status <> 'paid'",
+        `UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ? AND status = 'pending_payment'
+           AND payment_status IN ('pending','unpaid') AND paid_at IS NULL`,
         [now, order.id],
       ),
-      auditLogStatement(db, {
-        adminId: null,
-        action: "payment.failed",
-        entityType: "order",
-        entityId: order.id,
-        details: { plugin: pluginId, eventId: event.eventId, amountCents: event.amountCents },
-      }),
+      db.prepare(
+        `INSERT INTO audit_logs (id, action, entity_type, entity_id, details_json, created_at)
+         SELECT ?, 'payment.failed', 'order', id, ?, ? FROM orders WHERE id = ?
+           AND payment_status = 'failed' AND status = 'pending_payment'
+           AND EXISTS (SELECT 1 FROM payment_events WHERE plugin_id = ? AND event_id = ? AND processed_at IS NULL)`,
+        [newId("aud"), JSON.stringify({ plugin: pluginId, eventId: event.eventId, amountCents: event.amountCents }),
+          now, order.id, pluginId, eventKey],
+      ),
     ];
     return finalize(statements, "failed");
   }
@@ -247,7 +295,14 @@ export async function processPaymentEvent(
     return finish("refunded", "processed");
   }
 
-  return finish("pending", "processed");
+  if (event.type === "payment.pending" && event.statusDetail !== "ignored") {
+    return finalize([db.prepare(
+      `UPDATE orders SET payment_status = 'pending', updated_at = ?
+       WHERE id = ? AND status = 'pending_payment' AND payment_status = 'unpaid' AND paid_at IS NULL`,
+      [now, order.id],
+    )], "pending");
+  }
+  return finish("ignored", "ignored");
 }
 
 async function resolveOrder(db: Database, pluginId: string, event: PaymentEvent): Promise<OrderRow | null> {
@@ -299,8 +354,16 @@ async function findTransaction(
     );
     if (row) return row;
   }
+  if (identifiers.length > 0) {
+    return db.first<PaymentTransactionRow>(
+      `SELECT * FROM payment_transactions WHERE order_id = ? AND plugin_id = ?
+         AND (json_extract(metadata_json, '$.providerTransactionId') = ?
+              OR json_extract(metadata_json, '$.providerOrderId') = ?) LIMIT 1`,
+      [orderId, pluginId, event.providerTransactionId ?? null, event.providerOrderId ?? null],
+    );
+  }
   return db.first<PaymentTransactionRow>(
-    "SELECT * FROM payment_transactions WHERE order_id = ? AND plugin_id = ? ORDER BY created_at DESC LIMIT 1",
+    "SELECT * FROM payment_transactions WHERE order_id = ? AND plugin_id = ? AND status <> 'refunded' ORDER BY created_at DESC LIMIT 1",
     [orderId, pluginId],
   );
 }

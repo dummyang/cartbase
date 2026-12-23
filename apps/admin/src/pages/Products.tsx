@@ -158,6 +158,8 @@ interface EditorState {
 }
 
 interface VariantDraft {
+  options?: Record<string, string>;
+  compareAtPrice?: string | null;
   id?: string;
   title: string;
   sku: string;
@@ -216,6 +218,8 @@ export function ProductEditorPage({ id }: { id: string | null }) {
           title: variant.title,
           sku: variant.sku ?? "",
           price: moneyToInput(variant.price_cents, loaded.currency),
+          compareAtPrice: variant.compare_at_price_cents === null ? null : moneyToInput(variant.compare_at_price_cents, loaded.currency),
+          options: JSON.parse(variant.options_json || "{}") as Record<string, string>,
           stock: variant.stock,
           active: variant.active === 1,
         })));
@@ -292,9 +296,9 @@ export function ProductEditorPage({ id }: { id: string | null }) {
             title: variant.title,
             sku: variant.sku || null,
             price: variant.price,
-            compareAtPrice: null,
+            compareAtPrice: variant.compareAtPrice ?? null,
             stock: variant.stock,
-            options: {},
+            options: variant.options ?? {},
             active: variant.active,
           }))
           : [],

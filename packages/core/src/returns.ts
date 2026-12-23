@@ -20,7 +20,7 @@ export interface CreateOrderReturnInput {
 
 export interface OrderReturnView {
   return: OrderReturnRow;
-  items: Array<OrderReturnItemRow & { name: string; sku: string | null }>;
+  items: Array<OrderReturnItemRow & Pick<OrderItemRow, "name" | "sku" | "variant_title">>;
 }
 
 export async function listOrderReturns(db: Database, orderId: string): Promise<OrderReturnView[]> {
@@ -29,8 +29,8 @@ export async function listOrderReturns(db: Database, orderId: string): Promise<O
     [orderId],
   );
   if (returns.length === 0) return [];
-  const items = await db.all<OrderReturnItemRow & { name: string; sku: string | null }>(
-    `SELECT ri.*, oi.name, oi.sku
+  const items = await db.all<OrderReturnItemRow & Pick<OrderItemRow, "name" | "sku" | "variant_title">>(
+    `SELECT ri.*, oi.name, oi.sku, oi.variant_title
      FROM order_return_items ri
      JOIN order_returns r ON r.id = ri.return_id
      JOIN order_items oi ON oi.id = ri.order_item_id
@@ -50,8 +50,13 @@ export async function createOrderReturn(
   input: CreateOrderReturnInput,
   adminId: string,
 ): Promise<OrderReturnView> {
-  const order = await db.first<{ id: string }>("SELECT id FROM orders WHERE id = ?", [orderId]);
+  const order = await db.first<{ status: string; restocked_at: string | null }>(
+    "SELECT status, restocked_at FROM orders WHERE id = ?", [orderId],
+  );
   if (!order) throw new HttpError(404, "order_not_found", "Order not found.");
+  if (!["shipped", "completed"].includes(order.status) || order.restocked_at) {
+    throw new HttpError(409, "return_not_fulfilled", "Only shipped or completed orders can be returned.");
+  }
   if (input.items.length === 0) throw new HttpError(400, "empty_return", "Select at least one item to return.");
 
   const seen = new Set<string>();
@@ -122,7 +127,7 @@ export async function createOrderReturn(
       ));
     } else {
       statements.push(db.prepare(
-        "UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND manage_stock = 1",
+        "UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?",
         [item.quantity, now, line.product_id],
       ));
     }
@@ -134,11 +139,26 @@ export async function createOrderReturn(
     ));
   }
 
-  await db.batch(statements);
+  try {
+    await db.batch(statements);
+  } catch (error) {
+    // The trigger rolls back the entire return, including earlier lines, on a race.
+    const message = String(error);
+    if (message.includes("return_quantity_exceeded")) {
+      throw new HttpError(409, "return_quantity_exceeded", "The remaining return quantity changed. Refresh this order.");
+    }
+    if (message.includes("return_not_fulfilled")) {
+      throw new HttpError(409, "return_not_fulfilled", "Only shipped or completed orders can be returned.");
+    }
+    if (message.includes("return_restock_unavailable")) {
+      throw new HttpError(409, "return_restock_unavailable", "This item no longer has reserved stock. Record it without restocking.");
+    }
+    throw error;
+  }
   const created = await db.first<OrderReturnRow>("SELECT * FROM order_returns WHERE id = ?", [returnId]);
   if (!created) throw new HttpError(500, "return_failed", "The return could not be recorded.");
-  const items = await db.all<OrderReturnItemRow & { name: string; sku: string | null }>(
-    `SELECT ri.*, oi.name, oi.sku
+  const items = await db.all<OrderReturnItemRow & Pick<OrderItemRow, "name" | "sku" | "variant_title">>(
+    `SELECT ri.*, oi.name, oi.sku, oi.variant_title
      FROM order_return_items ri JOIN order_items oi ON oi.id = ri.order_item_id
      WHERE ri.return_id = ?`,
     [returnId],

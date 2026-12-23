@@ -5,7 +5,7 @@ description: Run CartBase locally, change the code and debug against a local D1 
 
 ## Requirements
 
-- Node.js 20+ (CI uses 24, `.nvmrc` pins 22)
+- Node.js 24 recommended (22.12 or newer for deployment and docs)
 - pnpm 10+ (`packageManager` pins 12.16.1)
 - Optional: a Cloudflare account, for real deployments
 

@@ -53,7 +53,7 @@ function percentToBps(value: string): number {
 
 const FIELDS: Array<{ key: string; label: string; hint?: string }> = [
   { key: "store.name", label: "Store name" },
-  { key: "store.currency", label: "Currency", hint: "ISO 4217 code, e.g. USD." },
+  { key: "store.currency", label: "Currency", hint: "Choose a three-letter code before adding products, shipping prices or fixed discounts." },
   { key: "store.locale", label: "Locale", hint: "e.g. en-US" },
   { key: "store.email", label: "Support email" },
   { key: "store.phone", label: "Support phone" },

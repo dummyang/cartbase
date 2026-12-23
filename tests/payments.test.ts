@@ -3,6 +3,7 @@ import { computeStripeSignature, verifyStripeSignature } from "@cartbase/plugin-
 import { createOrderAccessToken } from "@cartbase/core";
 import { Database } from "@cartbase/database";
 import { describe, expect, it } from "vitest";
+import { runScheduledTasks } from "../apps/worker/src/scheduled";
 
 const BASE = "https://example.com";
 const OWNER = { email: "owner@example.com", password: "Sup3rSecret!", name: "Owner", storeName: "Payments Store", currency: "USD" };
@@ -105,7 +106,7 @@ async function checkout(paymentMethod: string, email: string): Promise<Response>
 
 interface MockRoute {
   match: (url: string) => boolean;
-  reply: () => Response;
+  reply: (init?: RequestInit) => Response;
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -116,12 +117,12 @@ function jsonResponse(body: unknown, status = 200): Response {
 function mockFetch(routes: MockRoute[]): { calls: string[]; restore: () => void } {
   const original = globalThis.fetch;
   const calls: string[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     calls.push(url);
     const route = routes.find((candidate) => candidate.match(url));
     if (!route) throw new Error(`Unexpected outbound request: ${url}`);
-    return route.reply();
+    return route.reply(init);
   }) as typeof fetch;
   return {
     calls,
@@ -265,9 +266,13 @@ describe("Stripe payment plugin", () => {
       webhookSecret: "whsec_test_example",
     }, ["secretKey", "webhookSecret"]);
 
+    let expiresAt = 0;
     const mock = mockFetch([{
       match: (url) => url === "https://api.stripe.com/v1/checkout/sessions",
-      reply: () => jsonResponse({ id: "cs_test_123", url: "https://checkout.stripe.com/c/pay/cs_test_123" }),
+      reply: (init) => {
+        expiresAt = Number(new URLSearchParams(String(init?.body)).get("expires_at"));
+        return jsonResponse({ id: "cs_test_123", url: "https://checkout.stripe.com/c/pay/cs_test_123" });
+      },
     }]);
     try {
       await addToCart(productId, 2);
@@ -282,6 +287,8 @@ describe("Stripe payment plugin", () => {
     const order = await latestOrder();
     expect(order?.status).toBe("pending_payment");
     expect(order?.payment_status).toBe("unpaid");
+    const created = await database().first<{ created_at: string }>("SELECT created_at FROM orders WHERE id = ?", [order!.id]);
+    expect(expiresAt).toBe(Math.floor(Date.parse(created!.created_at) / 1000) + 3600);
     const transaction = await database().first<{ status: string; provider_id: string }>(
       "SELECT status, provider_id FROM payment_transactions WHERE order_id = ? AND plugin_id = 'stripe'",
       [order!.id],
@@ -676,6 +683,69 @@ describe("Stripe payment plugin", () => {
 });
 
 describe("order cancellation and payment retry", () => {
+  it("reuses an open Stripe session and refuses new payments after the reservation deadline", async () => {
+    await ensureSession();
+    const sessionId = "cs_retry_window";
+    const order = await createStripeOrder({
+      name: "Retry Window", slug: "retry-window", quantity: 1, email: "retry-window@example.com", sessionId,
+    });
+    const access = await createOrderAccessToken((env as unknown as { APP_MASTER_KEY: string }).APP_MASTER_KEY, order.id);
+    const url = `/orders/${encodeURIComponent(access)}/pay`;
+    const checkoutUrl = "https://checkout.stripe.com/c/pay/" + sessionId;
+    const lookup = mockFetch([{
+      match: (path) => path.endsWith("/" + sessionId),
+      reply: () => jsonResponse({ status: "open", payment_status: "unpaid", url: checkoutUrl }),
+    }]);
+    try {
+      await database().run("UPDATE orders SET created_at = ? WHERE id = ?", [new Date(Date.now() - 45 * 60_000).toISOString(), order.id]);
+      const retried = await request(url, { method: "POST" });
+      expect(retried.status).toBe(303);
+      expect(retried.headers.get("location")).toBe(checkoutUrl);
+      await database().run("UPDATE orders SET created_at = ? WHERE id = ?", [new Date(Date.now() - 61 * 60_000).toISOString(), order.id]);
+      expect((await request(url, { method: "POST" })).status).toBe(409);
+      expect(lookup.calls).toHaveLength(1);
+      expect(await database().all("SELECT * FROM payment_transactions WHERE order_id = ?", [order.id])).toHaveLength(1);
+    } finally {
+      lookup.restore();
+      await database().run("UPDATE orders SET created_at = ? WHERE id = ?", [new Date().toISOString(), order.id]);
+    }
+  });
+
+  it.each(["expired", "complete", "open", "paid", "unreachable"] as const)(
+    "rechecks a Stripe checkout before expiry when the provider reports %s", async (state) => {
+      await ensureSession();
+      const sessionId = "cs_reconcile_" + state;
+      const slug = "reconcile-" + state;
+      const order = await createStripeOrder({ name: "Reconcile", slug, quantity: 1, email: slug + "@example.com", sessionId });
+      await database().run("UPDATE orders SET created_at = ? WHERE id = ?", [new Date(Date.now() - 7_200_000).toISOString(), order.id]);
+      const lookup = mockFetch([{
+        match: (url) => url.endsWith("/" + sessionId),
+        reply: () => state === "unreachable" ? jsonResponse({}, 503) : jsonResponse({
+          status: state === "paid" ? "complete" : state, payment_status: state === "paid" ? "paid" : "unpaid",
+          amount_total: order.totalCents, currency: "usd", payment_intent: "pi_reconcile_" + state,
+        }),
+      }]);
+      try {
+        const summary = await runScheduledTasks(env as unknown as Parameters<typeof runScheduledTasks>[0]);
+        expect(lookup.calls).toHaveLength(1);
+        expect(summary.orders.expired).toBe(state === "expired" ? 1 : 0);
+        expect(summary.orders.failed).toBe(state === "unreachable" ? 1 : 0);
+        expect(await stockFor(slug)).toBe(state === "expired" ? 20 : 19);
+        const current = await database().first<{ status: string; payment_check_after: string | null }>(
+          "SELECT status, payment_check_after FROM orders WHERE id = ?", [order.id],
+        );
+        expect(current?.status).toBe(state === "expired" ? "cancelled" : state === "paid" ? "paid" : "pending_payment");
+        if (state === "paid") {
+          expect(await payStripeOrder(order.id, sessionId, "pi_reconcile_paid", order.totalCents, "evt_already_reconciled")).toBe("duplicate");
+        } else if (state !== "expired") {
+          expect(current?.payment_check_after).toBeTruthy();
+        }
+      } finally {
+        lookup.restore();
+      }
+    },
+  );
+
   it("restocks exactly once when cancelled through the status endpoint", async () => {
     await ensureSession();
     const suffix = Date.now();
@@ -812,9 +882,10 @@ describe("order cancellation and payment retry", () => {
 });
 
 describe("PayPal payment plugin", () => {
-  it("creates an order, captures on return and marks the internal order paid", async () => {
+  async function paypalOrder(providerId: string) {
+    const slug = providerId.replaceAll("_", "-").toLowerCase();
     await ensureSession();
-    const productId = await createProduct("PayPal Scarf", "paypal-scarf");
+    const productId = await createProduct("PayPal Scarf", slug);
     await enable("paypal");
     await configure("paypal", {
       mode: "sandbox",
@@ -828,17 +899,17 @@ describe("PayPal payment plugin", () => {
       {
         match: (url) => url.endsWith("/v2/checkout/orders"),
         reply: () => jsonResponse({
-          id: "PAYPAL_ORDER_1",
+          id: providerId,
           status: "CREATED",
-          links: [{ rel: "approve", href: "https://www.sandbox.paypal.com/checkoutnow?token=PAYPAL_ORDER_1" }],
+          links: [{ rel: "approve", href: "https://www.sandbox.paypal.com/checkoutnow?token=" + providerId }],
         }),
       },
     ]);
     try {
       await addToCart(productId, 1);
-      const response = await checkout("paypal", "paypal-buyer@example.com");
+      const response = await checkout("paypal", slug + "@example.com");
       expect(response.status).toBe(303);
-      expect(response.headers.get("location")).toContain("PAYPAL_ORDER_1");
+      expect(response.headers.get("location")).toContain(providerId);
     } finally {
       mock.restore();
     }
@@ -849,12 +920,17 @@ describe("PayPal payment plugin", () => {
       "SELECT provider_id, status FROM payment_transactions WHERE order_id = ? AND plugin_id = 'paypal'",
       [order!.id],
     );
-    expect(transaction?.provider_id).toBe("PAYPAL_ORDER_1");
+    expect(transaction?.provider_id).toBe(providerId);
     expect(transaction?.status).toBe("pending");
 
     const masterKey = (env as unknown as { APP_MASTER_KEY: string }).APP_MASTER_KEY;
     const access = await createOrderAccessToken(masterKey, order!.id);
 
+    return { order: order!, access, slug };
+  }
+
+  it("creates an order, captures on return and marks the internal order paid", async () => {
+    const { order, access } = await paypalOrder("PAYPAL_ORDER_1");
     const captureMock = mockFetch([
       { match: (url) => url.endsWith("/v1/oauth2/token"), reply: () => jsonResponse({ access_token: "A21AA_test_token", expires_in: 3600 }) },
       {
@@ -889,6 +965,48 @@ describe("PayPal payment plugin", () => {
     expect(paid?.status).toBe("paid");
     expect(paid?.payment_status).toBe("paid");
   });
+
+  it.each(["PENDING", "DECLINED", "MISSING"] as const)(
+    "does not accept a completed PayPal order when its capture is %s", async (state) => {
+      const providerId = "PAYPAL_" + state;
+      const { order, access, slug } = await paypalOrder(providerId);
+      const detail = (status: string) => jsonResponse({
+        id: providerId, status: "COMPLETED",
+        purchase_units: [{
+          payments: { captures: status === "MISSING" ? [] : [{
+            id: "CAPTURE_" + state, status, amount: { value: "25.00", currency_code: "USD" },
+          }] },
+        }],
+      });
+      const lookup = mockFetch([
+        { match: (url) => url.endsWith("/v1/oauth2/token"), reply: () => jsonResponse({ access_token: "test_token", expires_in: 3600 }) },
+        { match: (url) => url.endsWith("/" + providerId + "/capture"), reply: () => detail(state) },
+        { match: (url) => url.endsWith("/" + providerId), reply: () => detail("COMPLETED") },
+      ]);
+      try {
+        const callback = `/api/payments/paypal/return?access=${encodeURIComponent(access)}&token=${providerId}`;
+        const result = await request(callback);
+        const expected = state === "DECLINED" ? "failed" : "pending";
+        expect(result.headers.get("location")).toContain("payment=" + expected);
+        const current = () => database().first("SELECT status, payment_status FROM orders WHERE id = ?", [order.id]);
+        expect(await current()).toEqual({ status: "pending_payment", payment_status: expected });
+        expect(await database().exists("SELECT 1 FROM payment_transactions WHERE order_id = ? AND status = 'succeeded'", [order.id])).toBe(false);
+        if (state === "DECLINED") return;
+
+        await request(callback);
+        expect(lookup.calls.filter((url) => url.endsWith("/capture"))).toHaveLength(1);
+        await database().run("UPDATE orders SET created_at = ? WHERE id = ?", [new Date(Date.now() - 7_200_000).toISOString(), order.id]);
+        const summary = await runScheduledTasks(env as unknown as Parameters<typeof runScheduledTasks>[0]);
+        expect(summary.orders).toEqual({ expired: 0, failed: 0 });
+        expect(await current()).toEqual({ status: "paid", payment_status: "paid" });
+        expect(await stockFor(slug)).toBe(19);
+        expect(await database().all("SELECT status FROM payment_transactions WHERE order_id = ?", [order.id]))
+          .toEqual([{ status: "succeeded" }]);
+      } finally {
+        lookup.restore();
+      }
+    },
+  );
 
   it("tests PayPal credentials through the admin API", async () => {
     await ensureSession();

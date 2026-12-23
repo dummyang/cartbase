@@ -40,13 +40,14 @@ All of these are **shared across the whole Cloudflare account**, not per store.
 - **Small HTML**: themes are string renderers, not a large SSR framework. No React server rendering.
 - **No base64 media in D1**: images use external HTTPS URLs by default, or optional R2 uploads;
   only keys/URLs and metadata are stored.
-- **No polling / cron**: no background jobs or scheduled Workers. Email retries are lazy: they run
-  after a new order event or when an administrator presses Process queue.
+- **Scheduled maintenance** runs every five minutes. It checks up to 16 overdue orders and
+  dispatches up to five due emails. The order loop stops early to reserve D1 calls for the
+  last reconciliation and email delivery. Unconfirmed payments keep their inventory reservation.
 - **Remote plugins are pointer-based**: installing one stores a manifest and encrypted secret in D1;
   it does not add code or a database to the store. Calls to a remote plugin count as outbound
   subrequests (50 per invocation on Free), and the plugin's own hosting cost belongs to its author.
-- **No unnecessary subrequests**: storefront reads do not call external services. Payment provider
-  calls happen only during checkout/webhooks.
+- **Provider lookups** are limited to payment operations, including overdue checkout verification.
+  Budget for these calls when using a remote provider.
 - **Cache-friendly assets**: content-hashed JS/CSS, immutable media caching. HTML is private because
   it contains the visitor’s cart count.
 - **Storage guard**: when R2 is enabled, media uploads are refused at 80% of the R2 free storage

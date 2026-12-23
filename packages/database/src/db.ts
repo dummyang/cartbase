@@ -7,22 +7,32 @@ export type SqlValue = string | number | null;
 export class Database {
   constructor(private readonly d1: D1Database) {}
 
+  private calls = 0;
+
+  /** D1 round trips through this wrapper. Direct raw/statement execution is not counted. */
+  get requestCount(): number {
+    return this.calls;
+  }
+
   get raw(): D1Database {
     return this.d1;
   }
 
   async all<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): Promise<T[]> {
+    this.calls++;
     const stmt = params.length > 0 ? this.d1.prepare(sql).bind(...params) : this.d1.prepare(sql);
     const result = await stmt.all<T>();
     return result.results ?? [];
   }
 
   async first<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): Promise<T | null> {
+    this.calls++;
     const stmt = params.length > 0 ? this.d1.prepare(sql).bind(...params) : this.d1.prepare(sql);
     return (await stmt.first<T>()) ?? null;
   }
 
   async run(sql: string, params: SqlValue[] = []): Promise<D1Result<unknown>> {
+    this.calls++;
     const stmt = params.length > 0 ? this.d1.prepare(sql).bind(...params) : this.d1.prepare(sql);
     return stmt.run();
   }
@@ -30,6 +40,7 @@ export class Database {
   /** Atomic batch (wrapped in a transaction by D1). */
   async batch(statements: D1PreparedStatement[]): Promise<D1Result<unknown>[]> {
     if (statements.length === 0) return [];
+    this.calls++;
     return this.d1.batch(statements);
   }
 

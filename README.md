@@ -95,18 +95,18 @@ A running CartBase admin with the bundled English UI and demo catalog data. The 
 
 Cloudflare deploys CartBase into **your** account and provisions D1. R2 is optional. The button uses the repository's root `build` and `deploy` scripts: it builds the storefront/admin, then runs `scripts/deploy.mjs`. You do not need to create or paste any secrets: the script automatically generates `APP_MASTER_KEY` and `SETUP_TOKEN`, stores them as Worker secrets, and prints a private one-time setup URL in the deployment log.
 
-Open the **Setup link** from the latest successful deployment log. The setup page asks only for the administrator name, email and password. Store name and currency use sensible defaults and can be changed later in Admin → Settings. The setup token is carried in the private URL and is not shown as a form field.
+Open the **Setup link** from the first successful deployment log. The setup page asks only for the administrator name, email and password. Choose your currency in Admin → Settings before adding products, shipping fees or amount-based discounts. The setup token is carried in the private URL and is not shown as a form field.
 
-The one-time link stops working after the first administrator is created. If you deploy again before installation, use the refreshed link from the latest successful deployment log. No default admin password exists.
+The one-time link stops working after the first administrator is created. Keep the original setup link private. Redeploying preserves it by default. No default admin password exists.
 
 ### Where is my site link?
 
 The Deploy Button runs the build inside Cloudflare, so it cannot open a browser on your computer. You can find the URL in either place:
 
-1. **Build log**: **Workers & Pages → your project → Deployments → latest → Build logs**. The final lines contain `Website / 网站: https://…` and the one-time setup link.
+1. **Build log**: **Workers & Pages → your project → Deployments → latest → Build logs**. Look for `Website / 网站: https://…` near the end. The first installation log also contains the one-time setup link.
 2. **Dashboard**: **Workers & Pages → your project → Visit**. The `https://<worker>.<subdomain>.workers.dev` URL is also listed under **Settings → Domains & Routes**.
 
-If the setup link is lost before the first administrator is created, retry the deployment; the script prints a fresh one-time link. If the store is already installed, open `/admin` instead.
+If you lose the link before setup, check the original build log. To invalidate it and issue a replacement, use `--refresh-setup-token` on the matching deployment. After installation, open `/admin`.
 
 ## CLI deploy (recommended for a complete setup)
 
@@ -114,32 +114,24 @@ If the setup link is lost before the first administrator is created, retry the d
 git clone https://github.com/shuo-huge/cartbase.git
 cd cartbase
 pnpm install
-pnpm run deploy:cloudflare
+pnpm run deploy:cloudflare -- --new-store --name my-store --check
+pnpm run deploy:cloudflare -- --new-store --name my-store
 ```
 
-The CLI checks Node, Wrangler and Cloudflare login, then:
+Replace `my-store` with an unused Worker name. The check previews the target Worker, D1 database, R2 bindings and secret operations. A new store has its own `wrangler.cartbase-my-store.jsonc` and private `.cartbase/deploy-my-store.json`. Back up both. Configure any custom routes and R2 bindings separately for the new store.
 
-1. finds or creates a D1 database (reusing a database provisioned by the Deploy Button when present),
-2. writes the real IDs into `wrangler.jsonc`,
-3. builds the storefront and admin,
-4. applies remote migrations through the `DB` binding,
-5. deploys the Worker,
-6. preserves `APP_MASTER_KEY` and creates or refreshes the one-time setup token while the store is uninstalled,
-7. prints the store URL, admin URL and one-time setup link.
-
-Re-running is safe: existing resources and secrets are reused, and no data is overwritten. On a local interactive terminal the script opens the store/setup page in your browser automatically; use `--no-open` (or `CARTBASE_NO_OPEN=1`) to disable that.
+To update an existing store, keep the same name and omit `--new-store`. Omit `--name` for the primary store in `wrangler.jsonc`. The script verifies the existing DB binding and keys before migration. Resolve any configuration mismatch or secret lookup error before retrying.
 
 ```bash
-pnpm run deploy:cloudflare -- --name my-store   # named Worker / resources
-pnpm run deploy:cloudflare -- --check           # non-mutating environment check
-pnpm run deploy:cloudflare -- --no-open         # do not open a browser
+pnpm run deploy:cloudflare -- --name my-store --check
+pnpm run deploy:cloudflare -- --name my-store --no-open
 ```
 
 ---
 
 ## Local development
 
-Requirements: Node.js 20+ for the store (CI uses 24; `.nvmrc` pins 22) and pnpm 10+ (`packageManager` pins 12.16.1). The documentation site uses Astro 6 and requires Node.js 22.12+.
+Use Node.js 24 as in CI and the pinned pnpm 12.16.1. The deployment script and documentation site require Node.js 22.12 or newer.
 
 ```bash
 pnpm install

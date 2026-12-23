@@ -1,7 +1,7 @@
 import type { Database } from "@cartbase/database";
 import type { ShippingRateRow, ShippingZoneRow } from "@cartbase/database";
 import { HttpError, newId, nowIso, parseMoneyInput } from "@cartbase/shared";
-import { getSetting, SETTING_KEYS } from "./settings";
+import { getSetting, savePricedData, SETTING_KEYS } from "./settings";
 import { z } from "zod";
 
 export const shippingZoneInputSchema = z.object({
@@ -146,7 +146,7 @@ export async function createRate(db: Database, input: z.infer<typeof shippingRat
   const currency = await getSetting(db, SETTING_KEYS.storeCurrency, "USD");
   const id = newId("rate");
   const now = nowIso();
-  await db.run(
+  await savePricedData(db, currency, [db.prepare(
     `INSERT INTO shipping_rates (id, zone_id, name, price_cents, min_order_cents, max_order_cents, free_over_cents,
        is_active, position, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -157,13 +157,13 @@ export async function createRate(db: Database, input: z.infer<typeof shippingRat
       parseAmount(input.freeOver, "free shipping threshold", currency),
       input.isActive ? 1 : 0, input.position, now, now,
     ],
-  );
+  )]);
   return id;
 }
 
 export async function updateRate(db: Database, id: string, input: z.infer<typeof shippingRateInputSchema>): Promise<void> {
   const currency = await getSetting(db, SETTING_KEYS.storeCurrency, "USD");
-  const result = await db.run(
+  const [result] = await savePricedData(db, currency, [db.prepare(
     `UPDATE shipping_rates SET name = ?, price_cents = ?, min_order_cents = ?, max_order_cents = ?,
        free_over_cents = ?, is_active = ?, position = ?, updated_at = ? WHERE id = ?`,
     [
@@ -173,8 +173,8 @@ export async function updateRate(db: Database, id: string, input: z.infer<typeof
       parseAmount(input.freeOver, "free shipping threshold", currency),
       input.isActive ? 1 : 0, input.position, nowIso(), id,
     ],
-  );
-  if (!result.meta.changes) throw new HttpError(404, "rate_not_found", "Shipping rate not found.");
+  )]);
+  if (!result?.meta.changes) throw new HttpError(404, "rate_not_found", "Shipping rate not found.");
 }
 
 export async function deleteRate(db: Database, id: string): Promise<void> {

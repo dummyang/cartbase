@@ -80,7 +80,7 @@ export function OrdersPage() {
                   render: (order) => <div>{order.customer_name ?? <span class="muted">Guest</span>}<div class="muted small">{order.email}</div></div>,
                 },
                 { key: "status", label: "Status", render: (order) => <StatusBadge status={order.status} /> },
-                { key: "payment", label: "Payment", render: (order) => <StatusBadge status={order.payment_status} /> },
+                { key: "payment", label: "Payment", render: (order) => <StatusBadge status={order.payment_review ? "requires_review" : order.payment_status} /> },
                 { key: "total", label: "Total", render: (order) => <Money cents={order.total_cents} currency={order.currency} /> },
                 { key: "date", label: "Placed", render: (order) => formatDate(order.created_at) },
               ]}
@@ -157,7 +157,9 @@ export function OrderDetailPage({ id }: { id: string }) {
 
   const { order, items, addresses, transactions, logs } = data;
   const shipping = addresses.find((address) => address.type === "shipping");
-  const activeTransitions = TRANSITIONS[order.status] ?? [];
+  const activeTransitions = (TRANSITIONS[order.status] ?? []).filter(
+    (next) => next !== "awaiting_manual_payment" || order.payment_method === "manual",
+  );
   const canConfirm = order.payment_method === "manual" &&
     !["paid", "refunded", "partially_refunded"].includes(order.payment_status) &&
     !["cancelled", "refunded", "partially_refunded"].includes(order.status);
@@ -210,6 +212,11 @@ export function OrderDetailPage({ id }: { id: string }) {
         </div>
       </header>
 
+      {transactions.some((entry) => entry.status === "requires_review") && (
+        <p class="error-text" role="alert">
+          A payment arrived after this order was closed or paid. Check the provider transaction before issuing a refund or arranging fulfilment. Stock has not changed.
+        </p>
+      )}
       <div class="editor-grid">
         <div class="editor-main">
           <section class="card">
@@ -220,7 +227,7 @@ export function OrderDetailPage({ id }: { id: string }) {
                 <tbody>
                   {items.map((item) => (
                     <tr key={item.id}>
-                      <td>{item.name}{item.sku ? <div class="muted small">{item.sku}</div> : null}</td>
+                      <td>{item.name}{item.variant_title && <div>{item.variant_title}</div>}{item.sku ? <div class="muted small">{item.sku}</div> : null}</td>
                       <td><Money cents={item.unit_price_cents} currency={order.currency} /></td>
                       <td>{item.quantity}</td>
                       <td><Money cents={item.total_cents} currency={order.currency} /></td>
@@ -361,6 +368,7 @@ export function OrderDetailPage({ id }: { id: string }) {
                 <li key={transaction.id}>
                   <StatusBadge status={transaction.status} />
                   <span>{transaction.plugin_id}</span>
+                  {transaction.status === "requires_review" && <code>{transaction.provider_id}</code>}
                   <Money cents={transaction.amount_cents} currency={transaction.currency} />
                   <span class="muted small">{formatDate(transaction.created_at)}</span>
                 </li>
@@ -377,7 +385,8 @@ export function OrderDetailPage({ id }: { id: string }) {
           <section class="card">
             <div class="card-header">
               <h2>Returns</h2>
-              {items.some((item) => item.quantity > (returnedByItem.get(item.id) ?? 0)) && (
+              {["shipped", "completed"].includes(order.status) &&
+                items.some((item) => item.quantity > (returnedByItem.get(item.id) ?? 0)) && (
                 <button type="button" class="button button--small" onClick={() => setReturnOpen(true)}>Record return</button>
               )}
             </div>
@@ -393,7 +402,7 @@ export function OrderDetailPage({ id }: { id: string }) {
                       <span class="muted small"> · {entry.return.restock ? "Restocked" : "Not restocked"}</span>
                     </div>
                     <div class="muted small">
-                      {entry.items.map((item) => `${item.name} × ${item.quantity}`).join(", ")}
+                      {entry.items.map((item) => `${[item.name, item.variant_title, item.sku].filter(Boolean).join(" · ")} × ${item.quantity}`).join(", ")}
                     </div>
                     {entry.return.reason && <div class="muted small">{entry.return.reason}</div>}
                   </li>
@@ -440,7 +449,7 @@ export function OrderDetailPage({ id }: { id: string }) {
               if (remaining <= 0) return null;
               return (
                 <label class="field" key={item.id}>
-                  <span class="field-label">{item.name} <span class="muted small">({remaining} available)</span></span>
+                  <span class="field-label">{[item.name, item.variant_title, item.sku].filter(Boolean).join(" · ")} <span class="muted small">({remaining} available)</span></span>
                   <input
                     type="number"
                     min={0}

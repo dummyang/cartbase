@@ -40,7 +40,7 @@ function handleError(c: Context<AppContext>, error: unknown) {
 
 async function storeCurrency(c: Context<AppContext>): Promise<string> {
   const row = await db(c).first<{ value: string }>("SELECT value FROM store_settings WHERE key = 'store.currency'");
-  return (row?.value || "USD").toUpperCase();
+  return (row?.value || c.env.STORE_CURRENCY || "USD").toUpperCase();
 }
 
 const addItemSchema = z.object({

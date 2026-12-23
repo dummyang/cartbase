@@ -3,7 +3,7 @@
 ## 1. Prerequisites
 
 - A Cloudflare account on the **Free** plan.
-- Node.js 20+, pnpm 10+.
+- Node.js 24 recommended. Use the pnpm version pinned in `package.json`.
 - Wrangler authenticated: `npx wrangler login`.
 - Permission to create Workers and D1 resources. R2 is optional.
 
@@ -13,56 +13,30 @@
 
 Cloudflare clones the repository into your account, provisions the D1 database declared in `wrangler.jsonc`, then runs the build and deploy commands. R2 is optional. **You do not need to create or paste any secrets.**
 
-The `deploy` script runs the CartBase deployment CLI. It automatically:
+The installer verifies the Worker, D1 binding, installation state and secret names before applying migrations. On first installation it creates `APP_MASTER_KEY` and a one-time `SETUP_TOKEN` together with the Worker. Keep the first **Setup link** private. The page asks for your administrator name, email and password. Set your currency before adding products, priced shipping rates or amount-based coupons.
 
-1. checks Cloudflare authentication and finds the D1 database;
-2. applies remote database migrations;
-3. deploys the Worker;
-4. generates `APP_MASTER_KEY` and stores it as a Worker secret if it does not exist;
-5. generates a one-time `SETUP_TOKEN` and stores it as a Worker secret while the store is uninstalled; a new deployment before installation refreshes the private link;
-6. prints a private setup URL containing the one-time token in the successful deployment log.
+## 3. CLI deployment
 
-Open the **Setup link** from the latest successful deployment log. The setup page only asks for the administrator's name, email and password. Store name and currency start with sensible defaults and can be changed later in Admin → Settings. The token is carried in the private URL; it is not a form field.
-
-The setup link is invalidated after the first administrator is created. Before installation, a subsequent deployment may refresh the one-time link; use the link printed by the latest successful deployment.
-
-## 3. One-command deployment (CLI)
+Choose an unused Worker name for a new independent store. Preview the target before creating it.
 
 ```bash
 pnpm install
-pnpm run deploy:cloudflare
+pnpm run deploy:cloudflare -- --new-store --name fashion --check
+pnpm run deploy:cloudflare -- --new-store --name fashion
 ```
 
-Optional:
+- `--check` and `--dry-run` show the Worker, database, R2 bindings and planned secret operations without applying changes.
+- The new store gets a separate D1 and `wrangler.cartbase-fashion.jsonc`. Set up custom routing and additional bindings such as R2 in that file. The original shop retains its configuration.
+- For subsequent updates use `--name fashion` alone. Omit `--name` for the primary store defined by `wrangler.jsonc`. Clear any `CARTBASE_NAME` override when targeting the primary store.
+- `--skip-build` reuses an existing build. `--no-open` disables the automatic browser launch.
 
-```bash
-pnpm run deploy:cloudflare -- --name cartbase-fashion
-pnpm run deploy:cloudflare -- --check        # environment check only
-pnpm run deploy:cloudflare -- --skip-build   # reuse existing dist/
-```
-
-The script (`scripts/deploy.mjs`):
-1. checks Node, Wrangler and Cloudflare authentication;
-2. finds or creates a D1 database (never duplicates an existing one);
-3. writes Worker name and D1 id into `wrangler.jsonc`;
-4. builds the storefront and admin bundles;
-5. applies remote D1 migrations;
-6. deploys the Worker;
-7. preserves the existing `APP_MASTER_KEY`; it reuses or refreshes the setup token according to installation state;
-8. prints the store URL, admin URL and one-time setup link.
-
-State (including generated secrets) is written to `.cartbase/deploy.json`, which is gitignored. **Keep it private and back it up**; rotating `APP_MASTER_KEY` invalidates sessions and prevents previously encrypted payment credentials from being decrypted.
-
-Re-running the script is safe: it reuses resources and secrets and does not overwrite data. It never
-changes your Cloudflare plan.
+**Back up the configuration and private deployment state together.** Named stores use `.cartbase/deploy-fashion.json` and the primary store uses `.cartbase/deploy.json`. Keep a separate secure backup of the original master key. A deployment from another machine cannot retrieve secret values from Cloudflare. Replacing the master key invalidates sessions and makes previously encrypted payment credentials unreadable.
 
 ### Scheduled maintenance
 
-`wrangler.jsonc` includes a Cloudflare cron trigger (`*/5 * * * *`). The Worker scheduled handler:
+The Worker runs every five minutes. It checks unpaid online orders after 60 minutes and releases stock and coupons only if the order is still eligible and pending provider sessions can be closed safely. It leaves manual payments alone. Unknown provider states are retried later. A late payment for a cancelled order appears in Admin → Orders for manual reconciliation. If email is enabled and the store contact address is configured, CartBase queues a merchant alert. Verify the capture with the payment provider before deciding on fulfilment or a refund.
 
-- cancels online orders that remain `pending_payment` for more than 60 minutes, restoring stock and
-  releasing coupon usage;
-- dispatches due email outbox rows using the configured provider and retry backoff.
+Each run checks up to 16 overdue orders, stops early when the D1 request budget runs low and dispatches up to five due emails with retry backoff. Monitor pending payments and the email queue during busy periods.
 
 No separate cron service, queue, or paid plan is required. Deploying the Worker with `wrangler deploy`
 registers or updates the trigger.
@@ -71,16 +45,9 @@ registers or updates the trigger.
 
 The deployment log prints a private URL such as `https://<worker>/setup?token=<one-time-token>`. Open that link directly. CartBase fills the hidden setup token automatically, so the installer only enters the administrator name, email and password. The token is never displayed as a separate field.
 
-The setup page is no-store/no-referrer and closes permanently after the first owner account is created. If a deployment is run again before installation, use the refreshed link printed by that deployment.
+Creating the first owner permanently closes setup. Redeploying an uninstalled store preserves the existing token. To replace a lost link, add `--refresh-setup-token` to that store's deployment command once, then remove it.
 
-## 4. Manual deployment
-
-If you prefer to run Wrangler commands yourself, use the same installer script rather than creating secrets by hand:
-
-```bash
-pnpm install
-pnpm run deploy:cloudflare
-```
+## 4. Local development
 
 For local development, `pnpm run dev` creates local-only `.dev.vars` values automatically. The generated file is gitignored and is never uploaded to GitHub.
 
@@ -114,13 +81,14 @@ Set `DOCS_SITE_URL` in CI when using a custom domain so canonical URLs and the s
 ```bash
 git pull
 pnpm install
+# Append --name fashion to both commands for the named store above.
+pnpm run deploy:cloudflare -- --check
 pnpm run deploy:cloudflare
 ```
 
-- New migrations are applied before deployment.
-- Existing D1 data is untouched. R2 objects are not used by the default deployment.
-- Secrets are preserved.
-- If you add a plugin or theme, rebuild and redeploy; it will appear in the admin.
+Back up D1 first. Verify the account, database ID and secret permissions if the check fails. Restore any missing master key from backup. The script preserves existing bindings and applies remote migrations before publishing the Worker.
+
+Migration `0012_commerce_integrity.sql` is required by this Worker. It recalculates customer spending from payments minus refunds in the store currency and retains separate order currencies. It cannot reconstruct missing historical variant details or correct earlier stock discrepancies. Reconcile affected orders and inventory against your own records.
 
 ## 7. Backup
 
@@ -129,7 +97,7 @@ pnpm run deploy:cloudflare
 npx wrangler d1 export DB --remote --output backup-YYYYMMDD.sql
 ```
 
-Back up `.cartbase/deploy.json` separately and securely.
+For a named store, append `--config wrangler.cartbase-fashion.jsonc` to both export and restore commands. Verify the target before restoring. Securely back up the matching private state file separately.
 
 ## 8. Restore
 
@@ -164,12 +132,12 @@ database in the default deployment model.
 | Symptom | Cause / fix |
 |---|---|
 | Admin shows “UI has not been built” | Run `pnpm build` before `wrangler dev`/deploy |
-| Setup page says to open the deployment link | Use the private setup URL printed by the latest successful deployment log |
+| Setup page says to open the deployment link | Use the private setup URL printed by the first successful deployment log |
 | Setup returns “already installed” | The store has an owner; use `/admin` |
 | Cannot find the site URL after one-click deploy | Open **Workers & Pages → your project → Visit**, or check the latest **Build logs** for the `Website / 网站` line. The Cloudflare build runs remotely and cannot open your browser |
-| Lost the one-time setup link | Retry the deployment before creating the administrator; a fresh link is printed in the new build log |
+| Lost the one-time setup link | Check the first deployment log or use `--refresh-setup-token` once before creating the administrator |
 | `wrangler` says not authenticated | `npx wrangler login` |
-| Deployment fails on missing `database_id` | Run the script (it writes the id) or set it manually |
+| Deployment fails on missing `database_id` | Verify the target account and restore its DB binding. To create an independent store use `--new-store --name <unused-name>` |
 | Webhook signature failures | Verify the exact webhook secret and endpoint URL; Stripe requires the raw body |
 | Image upload unavailable | Configure R2 (`MEDIA` binding) or jsDelivr in **Settings → Media storage**. External HTTPS URLs remain available as an advanced option |
 | Email queue stays empty | Enable the Email Notifications plugin and save a From address plus a Resend key or the `EMAIL` binding |

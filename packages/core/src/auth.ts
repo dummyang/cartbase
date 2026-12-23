@@ -114,7 +114,10 @@ export async function setupStore(
   const now = nowIso();
   const adminId = newId("adm");
   const passwordHash = await hashPassword(input.password);
-  const currency = (input.currency || "USD").toUpperCase();
+  const currency = (input.currency || "USD").trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    return { ok: false, error: { code: "invalid_input", message: "Enter a three-letter currency code." } };
+  }
 
   // Atomic setup: admin, installation marker and store settings.
   await db.batch([

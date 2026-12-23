@@ -14,6 +14,14 @@ import {
 import { linkProps } from "../router";
 import type { Customer, Order } from "../types";
 
+function CustomerSpend({ customer }: { customer: Customer }) {
+  const totals = Object.entries(customer.spend_by_currency);
+  if (!totals.length) return <span>0</span>;
+  return <>{totals.map(([currency, cents]) =>
+    <span key={currency} style="display:block"><Money cents={cents} currency={currency} /> {currency}</span>
+  )}</>;
+}
+
 export function CustomersPage() {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -44,7 +52,7 @@ export function CustomersPage() {
                 { key: "name", label: "Customer", render: (customer) => <a class="text-link" {...linkProps(`/customers/${customer.id}`)}>{customer.name || customer.email}</a> },
                 { key: "email", label: "Email", render: (customer) => customer.email },
                 { key: "orders", label: "Orders", render: (customer) => customer.orders_count },
-                { key: "spent", label: "Spent", render: (customer) => <Money cents={customer.total_spent_cents} currency="USD" /> },
+                { key: "spent", label: "Spent", render: (customer) => <CustomerSpend customer={customer} /> },
                 { key: "joined", label: "Joined", render: (customer) => formatDate(customer.created_at) },
               ]}
             />
@@ -113,7 +121,7 @@ export function CustomerDetailPage({ id }: { id: string }) {
           <section class="card">
             <h2>Stats</h2>
             <p>Orders: {data.customer.orders_count}</p>
-            <p>Lifetime spend: <Money cents={data.customer.total_spent_cents} currency={data.orders[0]?.currency ?? "USD"} /></p>
+            <p>Lifetime spend: <CustomerSpend customer={data.customer} /></p>
             <p>Joined: {formatDate(data.customer.created_at)}</p>
           </section>
           <section class="card">

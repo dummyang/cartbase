@@ -1,5 +1,5 @@
 import type { Database } from "@cartbase/database";
-import { nowIso } from "@cartbase/shared";
+import { HttpError, nowIso } from "@cartbase/shared";
 
 export const SETTING_KEYS = {
   storeName: "store.name",
@@ -31,15 +31,18 @@ export async function getSettings(db: Database): Promise<Record<string, string>>
 }
 
 export async function setSetting(db: Database, key: string, value: string): Promise<void> {
-  await db.run(
-    `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    [key, value, nowIso()],
-  );
+  await setSettings(db, { [key]: value });
 }
 
-export async function setSettings(db: Database, values: Record<string, string>): Promise<void> {
+export async function setSettings(db: Database, values: Record<string, string>, defaultCurrency = "USD"): Promise<void> {
   const now = nowIso();
+  const currency = values[SETTING_KEYS.storeCurrency]?.trim().toUpperCase();
+  if (currency !== undefined) {
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw new HttpError(400, "invalid_currency", "Enter a three-letter currency code.");
+    }
+    values = { ...values, [SETTING_KEYS.storeCurrency]: currency };
+  }
   const statements = Object.entries(values).map(([key, value]) =>
     db.prepare(
       `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, ?)
@@ -47,7 +50,39 @@ export async function setSettings(db: Database, values: Record<string, string>):
       [key, value, now],
     ),
   );
-  await db.batch(statements);
+  if (currency !== undefined) {
+    // Materialise the fallback for older stores so even the first change goes
+    // through the same transactional guard as every later update.
+    statements.unshift(db.prepare(
+      "INSERT OR IGNORE INTO store_settings (key, value, updated_at) VALUES ('store.currency', ?, ?)",
+      [defaultCurrency.toUpperCase(), now],
+    ));
+  }
+  try {
+    await db.batch(statements);
+  } catch (error) {
+    if (String(error).includes("currency_in_use")) {
+      throw new HttpError(409, "currency_in_use",
+        "Currency is locked while products, cart items, priced shipping rates or amount-based coupons exist. Changing currency requires repricing.");
+    }
+    throw error;
+  }
+}
+
+/** Verify the currency used to parse prices inside the same transaction as the write. */
+export async function savePricedData(db: Database, currency: string, statements: D1PreparedStatement[]) {
+  try {
+    const [, ...results] = await db.batch([
+      db.prepare("INSERT INTO price_currency (currency) VALUES (?)", [currency]),
+      ...statements,
+    ]);
+    return results;
+  } catch (error) {
+    if (String(error).includes("currency_mismatch")) {
+      throw new HttpError(409, "currency_mismatch", "The store currency changed. Refresh the page and check all prices.");
+    }
+    throw error;
+  }
 }
 
 export interface StoreConfig {

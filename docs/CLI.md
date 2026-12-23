@@ -194,6 +194,8 @@ pnpm cartbase shipping rates create|update|delete
 pnpm cartbase tax list|create|update|delete
 ```
 
+`orders status ORDER_ID paid` uses the same confirmation flow as `orders confirm-payment` for manual payments. Online payments require provider confirmation. Returns require a shipped or completed order. Restocking is limited to quantities originally deducted and still eligible for return. A return does not issue a refund.
+
 Coupon `value` is an integer: percent `1–100`, or fixed amount in minor units. `coupons update` requires the full coupon JSON; use `coupons get` first so product/category scope IDs are preserved.
 
 ### Generic API and discovery

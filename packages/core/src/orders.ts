@@ -66,14 +66,22 @@ export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
   return ALLOWED_TRANSITIONS[from]?.includes(to) ?? false;
 }
 
+export const PAYMENT_WINDOW_MINUTES = 60;
+
+/** Fixed at order creation. A checkout retry never extends the inventory hold. */
+export function paymentDeadline(order: Pick<OrderRow, "created_at">): number {
+  return Date.parse(order.created_at) + PAYMENT_WINDOW_MINUTES * 60_000;
+}
+
 /**
  * Orders that may still start or retry a payment. Closed, fulfilled and
  * already-paid orders must not create a new provider checkout.
  */
 export function isOrderPayable(
-  order: Pick<OrderRow, "status" | "payment_status">,
+  order: Pick<OrderRow, "status" | "payment_status" | "created_at">,
 ): boolean {
-  return ["draft", "pending_payment"].includes(order.status) && order.payment_status !== "paid";
+  return ["draft", "pending_payment"].includes(order.status) &&
+    ["unpaid", "failed"].includes(order.payment_status) && Date.now() < paymentDeadline(order);
 }
 
 export async function createOrderAccessToken(masterKey: string, orderId: string): Promise<string> {
@@ -273,13 +281,12 @@ export async function createOrderFromCart(ctx: CheckoutContext): Promise<Created
 
   for (const line of view.lines) {
     statements.push(db.prepare(
-      `INSERT INTO order_items (id, order_id, product_id, variant_id, name, sku, unit_price_cents, quantity,
+      `INSERT INTO order_items (id, order_id, product_id, variant_id, variant_title, name, sku, unit_price_cents, quantity,
          total_cents, options_json, image_key, created_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, '{}',
-         (SELECT r2_key FROM product_images pi WHERE pi.product_id = ? ORDER BY pi.position, pi.created_at, pi.id LIMIT 1), ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        newId("oi"), orderId, line.productId, line.variantId, line.name,
-        line.unitPriceCents, line.quantity, line.totalCents, line.productId, now,
+        newId("oi"), orderId, line.productId, line.variantId, line.variantTitle, line.name, line.sku,
+        line.unitPriceCents, line.quantity, line.totalCents, line.optionsJson, line.imageKey, now,
       ],
     ));
     if (line.managedStock) {
@@ -317,8 +324,8 @@ export async function createOrderFromCart(ctx: CheckoutContext): Promise<Created
   }
 
   statements.push(db.prepare(
-    "UPDATE customers SET orders_count = orders_count + 1, total_spent_cents = total_spent_cents + ?, updated_at = ? WHERE id = ?",
-    [totalCents, now, customerId],
+    "UPDATE customers SET orders_count = orders_count + 1, updated_at = ? WHERE id = ?",
+    [now, customerId],
   ));
   statements.push(db.prepare("DELETE FROM cart_items WHERE cart_id = ?", [cart.id]));
   statements.push(db.prepare("DELETE FROM carts WHERE id = ?", [cart.id]));
@@ -358,41 +365,23 @@ async function compensateStock(db: Database, updates: StockUpdate[], now: string
 
 async function upsertCustomer(db: Database, input: CheckoutInput, now: string): Promise<string> {
   const email = input.email.toLowerCase();
-  const existing = await db.first<{ id: string }>("SELECT id FROM customers WHERE email = ? COLLATE NOCASE", [email]);
-  if (existing) {
-    await db.run(
-      "UPDATE customers SET name = ?, phone = ?, updated_at = ? WHERE id = ?",
-      [input.name, input.phone || null, now, existing.id],
-    );
-    const address = await db.first<{ id: string }>(
-      "SELECT id FROM customer_addresses WHERE customer_id = ? AND line1 = ? AND city = ? AND postal_code = ? LIMIT 1",
-      [existing.id, input.line1, input.city, input.postalCode],
-    );
-    if (!address) {
-      await db.run(
-        `INSERT INTO customer_addresses (id, customer_id, name, line1, line2, city, state, postal_code, country, phone, is_default, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-        [newId("caddr"), existing.id, input.name, input.line1, input.line2 || null, input.city,
-          input.state || null, input.postalCode, input.country, input.phone || null, now],
-      );
-    }
-    return existing.id;
-  }
-  const id = newId("cus");
-  await db.batch([
-    db.prepare(
-      `INSERT INTO customers (id, email, name, phone, notes, orders_count, total_spent_cents, created_at, updated_at)
-       VALUES (?, ?, ?, ?, '', 0, 0, ?, ?)`,
-      [id, email, input.name, input.phone || null, now, now],
-    ),
-    db.prepare(
-      `INSERT INTO customer_addresses (id, customer_id, name, line1, line2, city, state, postal_code, country, phone, is_default, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-      [newId("caddr"), id, input.name, input.line1, input.line2 || null, input.city,
-        input.state || null, input.postalCode, input.country, input.phone || null, now],
-    ),
-  ]);
-  return id;
+  const customer = await db.first<{ id: string }>(
+    `INSERT INTO customers (id, email, name, phone, notes, orders_count, total_spent_cents, created_at, updated_at)
+     VALUES (?, ?, ?, ?, '', 0, 0, ?, ?)
+     ON CONFLICT(email) DO UPDATE SET name = excluded.name, phone = excluded.phone, updated_at = excluded.updated_at
+     RETURNING id`,
+    [newId("cus"), email, input.name, input.phone || null, now, now],
+  );
+  if (!customer) throw new HttpError(500, "customer_failed", "The customer could not be saved.");
+  await db.run(
+    `INSERT INTO customer_addresses (id, customer_id, name, line1, line2, city, state, postal_code, country, phone, is_default, created_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOT EXISTS (SELECT 1 FROM customer_addresses WHERE customer_id = ?), ?
+     WHERE NOT EXISTS (SELECT 1 FROM customer_addresses WHERE customer_id = ? AND line1 = ? AND city = ? AND postal_code = ?)`,
+    [newId("caddr"), customer.id, input.name, input.line1, input.line2 || null, input.city,
+      input.state || null, input.postalCode, input.country, input.phone || null, customer.id, now,
+      customer.id, input.line1, input.city, input.postalCode],
+  );
+  return customer.id;
 }
 
 export interface OrderDetail {
@@ -457,7 +446,9 @@ export async function listOrders(
   const [count, list] = await db.batch([
     db.prepare(`SELECT COUNT(*) AS count FROM orders o ${where}`, params),
     db.prepare(
-      `SELECT o.*, c.name AS customer_name FROM orders o
+      `SELECT o.*, c.name AS customer_name,
+              EXISTS (SELECT 1 FROM payment_transactions t WHERE t.order_id = o.id AND t.status = 'requires_review') AS payment_review
+       FROM orders o
        LEFT JOIN customers c ON c.id = o.customer_id
        ${where} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`,
       [...params, query.perPage, (query.page - 1) * query.perPage],
@@ -473,35 +464,30 @@ export async function updateOrderStatus(
   db: Database,
   orderId: string,
   nextStatus: OrderStatus,
-): Promise<{ ok: true } | { ok: false; message: string }> {
+): Promise<OrderChange> {
   const order = await db.first<OrderRow>("SELECT * FROM orders WHERE id = ?", [orderId]);
-  if (!order) return { ok: false, message: "Order not found." };
-  if (order.status === nextStatus) {
-    // A legacy cancellation may have changed the status without restocking.
-    // Let the shared cancel path reconcile it (it is a no-op once restocked).
-    if (nextStatus === "cancelled") return cancelOrderAndRestock(db, orderId);
-    return { ok: true };
-  }
+  if (!order) throw new HttpError(404, "order_not_found", "Order not found.");
+  if (nextStatus === "cancelled") return cancelOrderAndRestock(db, orderId);
+  if (order.status === nextStatus) return { ok: true, changed: false };
   if (!(ORDER_STATUSES as readonly string[]).includes(nextStatus)) {
     return { ok: false, message: "Unknown order status." };
   }
-  if (nextStatus === "paid" && order.payment_method !== "manual") {
-    return { ok: false, message: "This order must be marked paid by a verified payment webhook." };
+  if (nextStatus === "paid") {
+    return { ok: false, message: "Use payment confirmation or a verified payment webhook to record payment." };
+  }
+  if (nextStatus === "awaiting_manual_payment" && order.payment_method !== "manual") {
+    return { ok: false, message: "An online payment cannot be converted to a manual payment." };
   }
   if (!canTransition(order.status, nextStatus)) {
     return { ok: false, message: `Cannot change an order from ${order.status} to ${nextStatus}.` };
   }
-  if (nextStatus === "cancelled") return cancelOrderAndRestock(db, orderId);
-  const now = nowIso();
-  await db.run(
-    `UPDATE orders SET status = ?, updated_at = ?,
-       payment_status = CASE WHEN ? = 'paid' THEN 'paid' ELSE payment_status END,
-       paid_at = CASE WHEN ? = 'paid' AND paid_at IS NULL THEN ? ELSE paid_at END,
-       cancelled_at = CASE WHEN ? = 'cancelled' AND cancelled_at IS NULL THEN ? ELSE cancelled_at END
-     WHERE id = ?`,
-    [nextStatus, now, nextStatus, nextStatus, now, nextStatus, now, orderId],
+  const result = await db.run(
+    "UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND restocked_at IS NULL",
+    [nextStatus, nowIso(), orderId, order.status],
   );
-  return { ok: true };
+  return result.meta.changes
+    ? { ok: true, changed: true }
+    : { ok: false, message: "The order changed. Refresh it before trying again." };
 }
 
 export async function confirmManualPayment(
@@ -509,34 +495,35 @@ export async function confirmManualPayment(
   orderId: string,
   adminId: string,
   note: string | null,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const order = await db.first<OrderRow>("SELECT * FROM orders WHERE id = ?", [orderId]);
-  if (!order) return { ok: false, message: "Order not found." };
-  if (order.payment_method !== "manual") {
-    return { ok: false, message: "Only manual payments can be confirmed by an administrator." };
-  }
-  if (order.payment_status === "paid") return { ok: true };
-  if (["cancelled", "refunded", "partially_refunded"].includes(order.status) ||
-      order.payment_status === "partially_refunded") {
-    return { ok: false, message: "This order can no longer accept payment." };
-  }
+): Promise<OrderChange> {
   const now = nowIso();
-  await db.batch([
-    db.prepare(
-      "UPDATE orders SET payment_status = 'paid', status = 'paid', paid_at = ?, updated_at = ? WHERE id = ?",
-      [now, now, orderId],
-    ),
+  const transactionId = newId("txn");
+  const [insert] = await db.batch([
     db.prepare(
       `INSERT INTO payment_transactions (id, order_id, plugin_id, provider_id, status, amount_cents, currency,
          provider_status, metadata_json, created_at, updated_at, paid_at)
-       VALUES (?, ?, 'manual', ?, 'succeeded', ?, ?, 'manually_confirmed', ?, ?, ?, ?)`,
-      [
-        newId("txn"), orderId, `manual-${orderId}`, order.total_cents, order.currency,
-        JSON.stringify({ confirmedBy: adminId, note: note ?? "" }), now, now, now,
-      ],
+       SELECT ?, id, 'manual', 'manual-' || id, 'succeeded', total_cents, currency,
+              'manually_confirmed', ?, ?, ?, ?
+       FROM orders WHERE id = ? AND payment_method = 'manual'
+         AND status IN ('awaiting_manual_payment', 'pending_payment')
+         AND payment_status IN ('unpaid', 'pending', 'failed')
+         AND refunded_cents = 0 AND restocked_at IS NULL AND paid_at IS NULL`,
+      [transactionId, JSON.stringify({ confirmedBy: adminId, note: note ?? "" }), now, now, now, orderId],
+    ),
+    db.prepare(
+      `UPDATE orders SET payment_status = 'paid', status = 'paid', paid_at = ?, updated_at = ?
+       WHERE id = ? AND EXISTS (SELECT 1 FROM payment_transactions WHERE id = ?)`,
+      [now, now, orderId, transactionId],
     ),
   ]);
-  return { ok: true };
+  if (insert?.meta.changes) return { ok: true, changed: true };
+  const order = await db.first<OrderRow>("SELECT * FROM orders WHERE id = ?", [orderId]);
+  if (!order) throw new HttpError(404, "order_not_found", "Order not found.");
+  if (order.payment_method !== "manual") {
+    return { ok: false, message: "Only manual payments can be confirmed by an administrator." };
+  }
+  if (order.payment_status === "paid") return { ok: true, changed: false };
+  return { ok: false, message: "This order can no longer accept payment." };
 }
 
 export async function addOrderInternalNote(db: Database, orderId: string, note: string): Promise<void> {
@@ -548,91 +535,116 @@ export async function addOrderInternalNote(db: Database, orderId: string, note: 
   await db.run("UPDATE orders SET internal_note = ?, updated_at = ? WHERE id = ?", [combined, timestamp, orderId]);
 }
 
-export async function cancelOrderAndRestock(db: Database, orderId: string): Promise<{ ok: true } | { ok: false; message: string }> {
-  const detail = await getOrderDetail(db, orderId);
-  if (!detail) return { ok: false, message: "Order not found." };
-  if (detail.order.payment_status === "refunded") {
-    return { ok: false, message: "A fully refunded order cannot be cancelled." };
-  }
-  if (["shipped", "completed", "refunded", "partially_refunded"].includes(detail.order.status)) {
-    return { ok: false, message: "A fulfilled or refunded order cannot be cancelled." };
-  }
+// Recheck eligibility inside the write transaction. The cron's candidate list
+// can be stale by the time a webhook, a shipment or another cron has committed.
+export const OVERDUE_ORDER_WHERE = `status = 'pending_payment'
+  AND payment_method <> 'manual'
+  AND paid_at IS NULL AND refunded_cents = 0 AND restocked_at IS NULL
+  AND (payment_check_after IS NULL OR payment_check_after <= strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  AND NOT EXISTS (SELECT 1 FROM payment_transactions t
+                  WHERE t.order_id = orders.id AND t.status IN ('succeeded','requires_review'))
+  AND created_at < ?`;
 
+const EXPIRED_ORDER_WHERE = `${OVERDUE_ORDER_WHERE} AND payment_status IN ('unpaid', 'failed')`;
+
+interface ExpiryClaim {
+  cutoff: string;
+  olderThanMinutes: number;
+  verifiedTransactions: string[];
+}
+
+type OrderChange = { ok: true; changed: boolean } | { ok: false; message: string };
+
+export async function cancelOrderAndRestock(
+  db: Database,
+  orderId: string,
+  expiry?: ExpiryClaim,
+): Promise<OrderChange> {
   const now = nowIso();
-  // Legacy cancelled orders may already have restock movements but no marker.
-  // Repair the marker instead of restoring the stock a second time.
-  if (detail.order.status === "cancelled" && !detail.order.restocked_at) {
-    const existingRestock = await db.first<{ id: string }>(
-      `SELECT id FROM inventory_movements
-       WHERE reference_type = 'order' AND reference_id = ? AND reason = 'restock'
-       LIMIT 1`,
-      [orderId],
-    );
-    if (existingRestock) {
-      await db.batch([
-        db.prepare(
-          "UPDATE orders SET restocked_at = COALESCE(cancelled_at, updated_at, ?) WHERE id = ? AND restocked_at IS NULL",
-          [now, orderId],
-        ),
-        // Legacy cancellations may not have released their coupon usage.
-        db.prepare(
-          `UPDATE coupons SET used_count = MAX(0, used_count - 1), updated_at = ?
-           WHERE id = (SELECT coupon_id FROM coupon_redemptions WHERE order_id = ?)`,
-          [now, orderId],
-        ),
-        db.prepare("DELETE FROM coupon_redemptions WHERE order_id = ?", [orderId]),
-      ]);
-      return { ok: true };
-    }
-  }
-  const claimToken = newId("rst");
-  const claimed = "(SELECT 1 FROM orders WHERE id = ? AND restock_token = ? AND restocked_at = ?)";
-  const statements: D1PreparedStatement[] = [
-    // Only one caller can claim the restock. Legacy cancelled orders with no
-    // restocked_at are repaired by the same path.
+  const token = newId("rst");
+  const claimed = "EXISTS (SELECT 1 FROM orders WHERE id = ? AND restock_token = ?)";
+  const condition = expiry ? `${EXPIRED_ORDER_WHERE}
+    AND NOT EXISTS (SELECT 1 FROM payment_transactions t
+                    WHERE t.order_id = orders.id AND t.status = 'pending'
+                      AND t.id NOT IN (SELECT value FROM json_each(?)))` : `restocked_at IS NULL
+    AND status IN ('draft','pending_payment','awaiting_manual_payment','paid','processing','cancelled')
+    AND payment_status <> 'refunded'`;
+
+  // A fresh token identifies precisely the movements inserted by this claim.
+  // Legacy cancellations with movements but no marker only need the marker
+  // and coupon repair. Older pre-shipment returns may cover part of a line.
+  const movements = `SELECT product_id, variant_id, SUM(delta) AS quantity
+    FROM inventory_movements
+    WHERE reference_type = 'order' AND reference_id = ? AND reason = 'restock'
+      AND id GLOB ?
+    GROUP BY product_id, variant_id`;
+  const movementPrefix = `inv_${token}_`;
+  const statements = [
     db.prepare(
-      "UPDATE orders SET restock_token = ?, restocked_at = ? WHERE id = ? AND restocked_at IS NULL",
-      [claimToken, now, orderId],
+      `UPDATE orders SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, ?),
+         restock_token = ?, restocked_at = ?, updated_at = ?
+       WHERE id = ? AND ${condition}`,
+      [now, token, now, now, orderId, ...(expiry ? [expiry.cutoff, JSON.stringify(expiry.verifiedTransactions)] : [])],
+    ),
+    db.prepare(
+      `INSERT INTO inventory_movements
+         (id, product_id, variant_id, delta, reason, reference_type, reference_id, created_by, created_at)
+       SELECT ? || line.id, line.product_id, line.variant_id, line.remaining, 'restock', 'order', ?, NULL, ?
+       FROM (
+         SELECT oi.*, oi.quantity - COALESCE((
+           SELECT SUM(ri.quantity) FROM order_return_items ri
+           JOIN order_returns r ON r.id = ri.return_id
+           WHERE ri.order_item_id = oi.id AND r.restock = 1
+         ), 0) AS remaining
+         FROM order_items oi WHERE oi.order_id = ?
+       ) line
+       WHERE ${claimed} AND line.remaining > 0
+         AND NOT EXISTS (SELECT 1 FROM inventory_movements
+                         WHERE reference_type = 'order' AND reference_id = ? AND reason = 'restock')
+         AND EXISTS (SELECT 1 FROM inventory_movements m
+                     WHERE m.reference_type = 'order' AND m.reference_id = line.order_id AND m.reason = 'sale'
+                       AND m.product_id = line.product_id AND m.variant_id IS line.variant_id)
+         AND (line.variant_id IS NULL OR EXISTS (
+           SELECT 1 FROM product_variants v WHERE v.id = line.variant_id AND v.product_id = line.product_id
+         ))`,
+      [movementPrefix, orderId, now, orderId, orderId, token, orderId],
+    ),
+    db.prepare(
+      `UPDATE products SET stock = products.stock + m.quantity, updated_at = ?
+       FROM (${movements}) m WHERE m.variant_id IS NULL AND products.id = m.product_id`,
+      [now, orderId, movementPrefix + "*"],
+    ),
+    db.prepare(
+      `UPDATE product_variants SET stock = product_variants.stock + m.quantity, updated_at = ?
+       FROM (${movements}) m WHERE product_variants.id = m.variant_id AND product_variants.product_id = m.product_id`,
+      [now, orderId, movementPrefix + "*"],
+    ),
+    db.prepare(
+      `UPDATE coupons SET used_count = MAX(0, used_count - 1), updated_at = ?
+       WHERE id = (SELECT coupon_id FROM coupon_redemptions WHERE order_id = ?) AND ${claimed}`,
+      [now, orderId, orderId, token],
+    ),
+    db.prepare(
+      `DELETE FROM coupon_redemptions WHERE order_id = ? AND ${claimed}`,
+      [orderId, orderId, token],
     ),
   ];
-  for (const item of detail.items) {
-    if (item.variant_id) {
-      statements.push(db.prepare(
-        `UPDATE product_variants SET stock = stock + ?, updated_at = ?
-         WHERE id = ? AND EXISTS ${claimed}`,
-        [item.quantity, now, item.variant_id, orderId, claimToken, now],
-      ));
-    } else {
-      statements.push(db.prepare(
-        `UPDATE products SET stock = stock + ?, updated_at = ?
-         WHERE id = ? AND manage_stock = 1 AND EXISTS ${claimed}`,
-        [item.quantity, now, item.product_id, orderId, claimToken, now],
-      ));
-    }
+  if (expiry) {
     statements.push(db.prepare(
-      `INSERT INTO inventory_movements (id, product_id, variant_id, delta, reason, reference_type, reference_id, created_by, created_at)
-       SELECT ?, ?, ?, ?, 'restock', 'order', ?, NULL, ?
-       WHERE EXISTS ${claimed}`,
-      [newId("inv"), item.product_id, item.variant_id, item.quantity, orderId, now, orderId, claimToken, now],
+      `INSERT INTO audit_logs (id, action, entity_type, entity_id, details_json, created_at)
+       SELECT ?, 'order.expired', 'order', id,
+         json_object('orderNumber', order_number, 'olderThanMinutes', ?, 'expiredAt', ?), ?
+       FROM orders WHERE id = ? AND restock_token = ?`,
+      [newId("aud"), expiry.olderThanMinutes, now, now, orderId, token],
     ));
   }
-  statements.push(db.prepare(
-    `UPDATE coupons SET used_count = MAX(0, used_count - 1), updated_at = ?
-     WHERE id = (SELECT coupon_id FROM coupon_redemptions WHERE order_id = ?)
-       AND EXISTS ${claimed}`,
-    [now, orderId, orderId, claimToken, now],
-  ));
-  statements.push(db.prepare(
-    `DELETE FROM coupon_redemptions WHERE order_id = ? AND EXISTS ${claimed}`,
-    [orderId, orderId, claimToken, now],
-  ));
-  statements.push(db.prepare(
-    `UPDATE orders SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, ?), updated_at = ?
-     WHERE id = ? AND restock_token = ? AND restocked_at = ?`,
-    [now, now, orderId, claimToken, now],
-  ));
-  await db.batch(statements);
-  return { ok: true };
+  const [claim] = await db.batch(statements);
+  if (claim?.meta.changes) return { ok: true, changed: true };
+  if (expiry) return { ok: true, changed: false };
+  const order = await db.first<OrderRow>("SELECT * FROM orders WHERE id = ?", [orderId]);
+  if (!order) throw new HttpError(404, "order_not_found", "Order not found.");
+  if (order.status === "cancelled") return { ok: true, changed: false };
+  return { ok: false, message: "A fulfilled or fully refunded order cannot be cancelled." };
 }
 
 export async function recordManualRefund(

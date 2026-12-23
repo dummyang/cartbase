@@ -25,6 +25,10 @@ async function createOrder(client: ReturnType<typeof createClient>, suffix: numb
     "SELECT id FROM order_items WHERE order_id = ?",
     [order!.id],
   );
+  const post = (action: string, body: unknown) =>
+    client.json(`/api/admin/orders/${order!.id}/${action}`, "POST", body, client.csrfHeaders());
+  expect((await post("confirm-payment", {})).status).toBe(200);
+  expect((await post("status", { status: "shipped" })).status).toBe(200);
   return { orderId: order!.id, itemId: item!.id, productId, slug };
 }
 

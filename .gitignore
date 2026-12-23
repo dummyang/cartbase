@@ -18,6 +18,7 @@ Thumbs.db
 .idea/
 deploy.config.json
 .cartbase/
+wrangler.cartbase-*.jsonc
 .cloudcart/
 .gstack/
 business/

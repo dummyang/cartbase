@@ -102,6 +102,12 @@ class StripePaymentPlugin implements PaymentPlugin {
     const join = (url: string) => `${url}${url.includes("?") ? "&" : "?"}session_id={CHECKOUT_SESSION_ID}`;
     const params = new URLSearchParams();
     params.set("mode", "payment");
+    if (order.expiresAt !== undefined) {
+      if (order.expiresAt <= Math.floor(Date.now() / 1000) + 30 * 60) {
+        throw new Error("Too little time remains to create a Stripe checkout.");
+      }
+      params.set("expires_at", String(order.expiresAt));
+    }
     params.set("success_url", join(input.successUrl));
     params.set("cancel_url", input.cancelUrl);
     params.set("client_reference_id", order.id);
@@ -201,6 +207,7 @@ class StripePaymentPlugin implements PaymentPlugin {
       amountCents: 0,
       currency,
       rawType: type,
+      statusDetail: "ignored",
     };
   }
 
@@ -210,10 +217,15 @@ class StripePaymentPlugin implements PaymentPlugin {
       headers: { Authorization: `Bearer ${config.secretKey}` },
     });
     if (!response.ok) throw new Error(`Stripe session lookup failed (${response.status}).`);
-    const body = (await response.json()) as { payment_status?: string; amount_total?: number; currency?: string };
+    const body = (await response.json()) as {
+      status?: string; payment_status?: string; amount_total?: number; currency?: string;
+      payment_intent?: string; url?: string;
+    };
     return {
       paid: body.payment_status === "paid",
-      status: body.payment_status ?? "unknown",
+      status: body.status === "expired" && body.payment_status !== "unpaid" ? "unknown" : body.status ?? "unknown",
+      providerTransactionId: body.payment_intent ?? null,
+      checkoutUrl: body.url ?? null,
       amountCents: body.amount_total ?? 0,
       currency: (body.currency ?? "usd").toUpperCase(),
     };

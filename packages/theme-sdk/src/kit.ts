@@ -1,6 +1,6 @@
 import { escapeAttr, escapeHtml, formatMoney, type PageSection } from "@cartbase/shared";
 import { sanitizeHtml } from "@cartbase/security";
-import { frameSection } from "./html";
+import { frameSection, variantSelect } from "./html";
 import type { ThemeManifest } from "./manifest";
 import type {
   CartData,
@@ -815,11 +815,9 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
       const product = data.product;
       const mainImage = data.images[0]?.url ?? product.imageUrl;
       const compare = product.compareAtPriceCents && product.compareAtPriceCents > product.priceCents
-        ? `<s>${formatMoney(product.compareAtPriceCents, product.currency)}</s>` : "";
-      const category = data.related.length > 0 ? null : null;
+        ? formatMoney(product.compareAtPriceCents, product.currency) : "";
       const variantField = data.variants.length > 0
-        ? `<div class="tk-field"><label for="variant">Option</label><select id="variant" data-variant-select>${data.variants.map((variant) =>
-          `<option value="${escapeAttr(variant.id)}"${variant.stock <= 0 ? " disabled" : ""}>${escapeHtml(variant.title)} — ${formatMoney(variant.priceCents, product.currency)}</option>`).join("")}</select></div>`
+        ? `<div class="tk-field"><label for="variant">Option</label>${variantSelect(data, labels.soldOut)}</div>`
         : "";
       return layout(ctx, `<div class="tk-section"><div class="tk-container">
         <nav class="tk-breadcrumbs" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/products">${escapeHtml(labels.shop)}</a><span>/</span><span>${escapeHtml(product.name)}</span></nav>
@@ -830,7 +828,7 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
           </div>
           <div class="tk-pdp-info">
             <h1>${escapeHtml(product.name)}</h1>
-            <p class="tk-pdp-price">${formatMoney(product.priceCents, product.currency)} ${compare}</p>
+            <p class="tk-pdp-price" aria-live="polite"><span data-variant-price>${formatMoney(product.priceCents, product.currency)}</span> <s data-variant-compare${compare ? "" : " hidden"}>${compare}</s></p>
             <p class="tk-muted" style="font-size:.84rem">${product.inStock ? "In stock" : `<span class="tk-error">${escapeHtml(labels.soldOut)}</span>`}</p>
             <div style="margin:20px 0">
               ${variantField}
@@ -842,7 +840,7 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
           </div>
         </div>
         <div class="tk-mobile-buybar" data-sticky-product-bar aria-hidden="true">
-          <div class="tk-mobile-buybar-copy"><strong>${escapeHtml(product.name)}</strong><span>${formatMoney(product.priceCents, product.currency)}</span></div>
+          <div class="tk-mobile-buybar-copy"><strong>${escapeHtml(product.name)}</strong><span data-variant-price>${formatMoney(product.priceCents, product.currency)}</span></div>
           <button class="tk-btn" type="button" data-add-to-cart data-sticky-add-to-cart data-product-id="${escapeAttr(product.id)}" ${product.inStock ? "" : "disabled"}>${escapeHtml(labels.addToCart)}</button>
         </div>
       </div></div>

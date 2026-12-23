@@ -95,18 +95,18 @@
 
 Cloudflare 会把 CartBase 部署到**你的账户**并创建 D1。R2 是可选的。按钮会使用仓库根目录的 `build` 和 `deploy` 脚本：先构建前台和后台，再执行 `scripts/deploy.mjs`。**不需要手动生成、复制或填写任何密钥。** 部署脚本会自动生成 `APP_MASTER_KEY` 和 `SETUP_TOKEN`，将它们保存为 Worker Secret，并在部署日志中输出一个私密的一次性安装链接。
 
-打开最近一次成功部署日志中的 **Setup link**。安装页面只需要填写管理员姓名、邮箱和密码。商店名称和货币使用默认值，安装后可以在后台「设置」中修改。初始化令牌已经包含在私密链接中，不会作为表单字段显示。
+打开首次成功部署日志中的 **Setup link**。安装页面只需要填写管理员姓名、邮箱和密码。请在添加商品、运费金额或固定金额优惠前，先到后台「设置」中选好店铺币种。初始化令牌已经包含在私密链接中，不会作为表单字段显示。
 
-创建第一个管理员后，一次性链接立即失效。如果在初始化前再次部署，请使用最新一次成功部署日志中的新链接。系统没有默认管理员密码。
+创建第一个管理员后，一次性链接立即失效。重复部署默认保留原安装链接，请妥善保管。系统没有默认管理员密码。
 
 ### 部署成功后，我的网站链接在哪里？
 
 一键部署按钮在 Cloudflare 云端运行，无法在你的电脑上自动打开浏览器。可以从这两个地方找到网址：
 
-1. **构建日志**：**Workers & Pages → 你的项目 → Deployments / 部署 → 最新一次 → Build logs / 构建日志**。日志最后会显示 `Website / 网站: https://…` 和一次性安装链接。
+1. **构建日志**：**Workers & Pages → 你的项目 → Deployments / 部署 → 最新一次 → Build logs / 构建日志**。日志末尾会显示 `Website / 网站: https://…`，首次安装日志还会显示一次性安装链接。
 2. **Dashboard**：**Workers & Pages → 你的项目 → Visit**。`https://<worker>.<子域>.workers.dev` 也可以在该项目的 **Settings → Domains & Routes** 中看到。
 
-如果还没创建管理员就丢失了安装链接，重新执行一次部署即可；脚本会生成并打印新的一次性链接。如果商城已经安装完成，直接打开 `/admin` 登录。
+如果还没创建管理员就丢失了安装链接，请查找首次部署日志。如需让旧链接失效，可在对应店铺的部署命令中加上 `--refresh-setup-token`。已安装的店铺直接打开 `/admin` 登录。
 
 ## CLI 部署（推荐，最完整）
 
@@ -114,32 +114,24 @@ Cloudflare 会把 CartBase 部署到**你的账户**并创建 D1。R2 是可选�
 git clone https://github.com/shuo-huge/cartbase.git
 cd cartbase
 pnpm install
-pnpm run deploy:cloudflare
+pnpm run deploy:cloudflare -- --new-store --name my-store --check
+pnpm run deploy:cloudflare -- --new-store --name my-store
 ```
 
-脚本会依次检查 Node、Wrangler 和 Cloudflare 登录状态，然后：
+把 `my-store` 换成未使用的 Worker 名称。第一条部署命令只预览 Worker、D1、R2 绑定和密钥操作。新店有独立的 `wrangler.cartbase-my-store.jsonc` 和私密的 `.cartbase/deploy-my-store.json`，请备份这两个文件。自定义路由、R2 绑定需为新店单独配置。
 
-1. 查找或创建 D1 数据库（优先复用一键部署按钮已创建的数据库）；
-2. 把真实 ID 写入 `wrangler.jsonc`；
-3. 构建前台和后台；
-4. 通过 `DB` 绑定执行远程数据库迁移；
-5. 部署 Worker；
-6. 保留现有 `APP_MASTER_KEY`，并在商城尚未初始化时生成或刷新一次性安装令牌；
-7. 输出商城地址、后台地址和一次性初始化链接。
-
-可重复执行：已有资源和密钥会复用，不会覆盖业务数据。在本地交互式终端运行时，脚本部署完成后会自动打开商城/安装页面；使用 `--no-open`（或 `CARTBASE_NO_OPEN=1`）可以关闭自动打开。
+更新已有店铺时保留原名称，去掉 `--new-store`。更新 `wrangler.jsonc` 中的主店时省略 `--name`。脚本会在迁移前检查数据库绑定和密钥，若配置不匹配或查询失败，请先核对账户和权限。
 
 ```bash
-pnpm run deploy:cloudflare -- --name my-store   # 指定 Worker/资源名称
-pnpm run deploy:cloudflare -- --check           # 只检查环境，不修改资源
-pnpm run deploy:cloudflare -- --no-open         # 不自动打开浏览器
+pnpm run deploy:cloudflare -- --name my-store --check
+pnpm run deploy:cloudflare -- --name my-store --no-open
 ```
 
 ---
 
 ## 本地开发
 
-要求：商城使用 Node.js 20+（CI 使用 24，`.nvmrc` 固定 22）、pnpm 10+（`packageManager` 固定 12.16.1）。文档站使用 Astro 6，需要 Node.js 22.12+。
+建议使用与 CI 相同的 Node.js 24 和项目指定的 pnpm 12.16.1。部署脚本和文档站需要 Node.js 22.12 或更高版本。
 
 ```bash
 pnpm install

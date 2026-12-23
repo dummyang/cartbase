@@ -11,6 +11,7 @@ import {
   type ProductType,
 } from "@cartbase/shared";
 import { z } from "zod";
+import { savePricedData } from "./settings";
 
 export const variantInputSchema = z.object({
   id: z.string().max(120).optional(),
@@ -54,6 +55,7 @@ export interface AdminProduct extends ProductRow {
 
 export interface PublicProduct {
   id: string;
+  sku: string | null;
   slug: string;
   name: string;
   description: string;
@@ -183,7 +185,7 @@ export async function createProduct(
     });
   }
 
-  await db.batch(statements);
+  await savePricedData(db, currency, statements);
   return id;
 }
 
@@ -196,6 +198,9 @@ export async function updateProduct(
 ): Promise<void> {
   const existing = await db.first<ProductRow>("SELECT * FROM products WHERE id = ?", [id]);
   if (!existing) throw new HttpError(404, "product_not_found", "Product not found.");
+  if (existing.currency.toUpperCase() !== currency.toUpperCase()) {
+    throw new HttpError(409, "currency_mismatch", "This product has a different currency. Review its prices before editing.");
+  }
 
   const priceCents = parseOptionalMoney(input.price, currency);
   if (priceCents === null) throw new HttpError(400, "invalid_price", "Price is required.");
@@ -292,7 +297,7 @@ export async function updateProduct(
     statements.push(db.prepare("INSERT INTO product_tags (product_id, tag) VALUES (?, ?)", [id, tag]));
   }
 
-  await db.batch(statements);
+  await savePricedData(db, currency, statements);
 }
 
 export async function deleteProduct(db: Database, id: string): Promise<void> {
@@ -373,11 +378,26 @@ export async function listAdminProducts(
   };
 }
 
+// Use the first purchasable option consistently on cards, product pages and
+// structured data. A variable product with no active options is sold out.
+const PUBLIC_PRODUCT_COLUMNS = `p.id, p.slug, p.name, p.description, p.currency, p.featured,
+  COALESCE(v.sku, p.sku) AS sku, COALESCE(v.price_cents, p.price_cents) AS price_cents,
+  CASE WHEN p.type = 'variable' THEN v.compare_at_price_cents ELSE p.compare_at_price_cents END AS compare_at_price_cents,
+  CASE WHEN p.type = 'variable' THEN COALESCE(v.stock, 0) ELSE p.stock END AS stock,
+  CASE WHEN p.type = 'variable' THEN 1 ELSE p.manage_stock END AS manage_stock,
+  (SELECT r2_key FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_key,
+  (SELECT alt FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_alt`;
+const DEFAULT_OPTION_JOIN = `LEFT JOIN product_variants v ON v.id = (
+  SELECT opt.id FROM product_variants opt
+  WHERE p.type = 'variable' AND opt.product_id = p.id AND opt.active = 1
+  ORDER BY (opt.stock > 0) DESC, opt.position, opt.id LIMIT 1
+)`;
+
 const PUBLIC_SORT: Record<string, string> = {
   newest: "p.created_at DESC",
   oldest: "p.created_at ASC",
-  price_asc: "p.price_cents ASC",
-  price_desc: "p.price_cents DESC",
+  price_asc: "price_cents ASC",
+  price_desc: "price_cents DESC",
   name: "p.name ASC",
   featured: "p.featured DESC, p.created_at DESC",
 };
@@ -408,11 +428,8 @@ export async function listPublicProducts(
   const [countResult, listResult] = await db.batch([
     db.prepare(`SELECT COUNT(*) AS count FROM products p ${where}`, params),
     db.prepare(
-      `SELECT p.id, p.slug, p.name, p.description, p.price_cents, p.compare_at_price_cents, p.currency,
-              p.stock, p.manage_stock, p.featured,
-              (SELECT r2_key FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_key,
-              (SELECT alt FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_alt
-       FROM products p ${where}
+      `SELECT ${PUBLIC_PRODUCT_COLUMNS}
+       FROM products p ${DEFAULT_OPTION_JOIN} ${where}
        ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`,
       [...params, query.perPage, (query.page - 1) * query.perPage],
@@ -449,18 +466,15 @@ export interface PublicProductDetail {
 
 export async function getPublicProductBySlug(db: Database, slug: string): Promise<PublicProductDetail | null> {
   const product = await db.first<PublicProduct>(
-    `SELECT p.id, p.slug, p.name, p.description, p.price_cents, p.compare_at_price_cents, p.currency,
-            p.stock, p.manage_stock, p.featured, p.seo_title, p.seo_description,
-            (SELECT r2_key FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_key,
-            (SELECT alt FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_alt
-     FROM products p WHERE p.slug = ? AND p.status = 'active' LIMIT 1`,
+    `SELECT ${PUBLIC_PRODUCT_COLUMNS}, p.seo_title, p.seo_description
+     FROM products p ${DEFAULT_OPTION_JOIN} WHERE p.slug = ? AND p.status = 'active' LIMIT 1`,
     [slug],
   );
   if (!product) return null;
 
   const [images, variants, categories, tags] = await db.batch([
     db.prepare("SELECT * FROM product_images WHERE product_id = ? ORDER BY position, created_at, id", [product.id]),
-    db.prepare("SELECT * FROM product_variants WHERE product_id = ? AND active = 1 ORDER BY position", [product.id]),
+    db.prepare("SELECT * FROM product_variants WHERE product_id = ? AND active = 1 ORDER BY position, id", [product.id]),
     db.prepare(
       `SELECT c.id, c.slug, c.name FROM product_categories pc JOIN categories c ON c.id = pc.category_id
        WHERE pc.product_id = ? ORDER BY c.position`,
@@ -475,11 +489,8 @@ export async function getPublicProductBySlug(db: Database, slug: string): Promis
   if (categoryList.length > 0) {
     const categoryIds = categoryList.map((c) => c.id);
     const rows = await db.all<PublicProduct>(
-      `SELECT DISTINCT p.id, p.slug, p.name, p.description, p.price_cents, p.compare_at_price_cents, p.currency,
-              p.stock, p.manage_stock, p.featured,
-              (SELECT r2_key FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_key,
-              (SELECT alt FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position, pi.created_at, pi.id LIMIT 1) AS image_alt
-       FROM products p
+      `SELECT DISTINCT ${PUBLIC_PRODUCT_COLUMNS}
+       FROM products p ${DEFAULT_OPTION_JOIN}
        JOIN product_categories pc ON pc.product_id = p.id
        WHERE pc.category_id IN (${categoryIds.map(() => "?").join(",")})
          AND p.id <> ? AND p.status = 'active'

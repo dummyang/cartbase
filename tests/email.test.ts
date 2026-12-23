@@ -106,6 +106,29 @@ describe("email notifications", () => {
     expect(recipients.map((row) => row.recipient).sort()).toEqual(["copy-buyer@example.com", "support@example.com"]);
   });
 
+  it("sends late payment reviews only to the merchant, with an admin link", async () => {
+    const client = createClient();
+    await client.ensureSession();
+    await enableEmail(client);
+    await client.json("/api/admin/settings", "PUT", {
+      settings: { "store.email": "support@example.com" },
+    }, client.csrfHeaders());
+    const orderId = await checkoutOrder(client, "review-buyer@example.com");
+    const queued = await enqueueOrderEventEmails(database(), "payment.review_required", orderId, {
+      masterKey: "test-master-key-0123456789abcdef", origin: "https://example.com/",
+    });
+    expect(queued).toBe(1);
+    const rows = await database().all(
+      "SELECT recipient, recipient_role, text_body, html_body FROM email_outbox WHERE order_id = ? AND event = 'payment.review_required'",
+      [orderId],
+    );
+    const url = `https://example.com/admin/orders/${orderId}`;
+    expect(rows).toEqual([{
+      recipient: "support@example.com", recipient_role: "store",
+      html_body: expect.stringContaining(url), text_body: expect.stringContaining(url),
+    }]);
+  });
+
   it("records provider failures, backs off, and retries", async () => {
     const client = createClient();
     await client.ensureSession();

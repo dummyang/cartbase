@@ -125,6 +125,32 @@ function showMessage(message: string, isError = true): void {
 }
 
 export function bindCartButtons(cart: CartStore): void {
+  const selector = document.querySelector("[data-variant-select]") as HTMLSelectElement | null;
+  if (selector) {
+    const syncVariant = () => {
+      const option = selector.selectedOptions[0];
+      if (!option?.dataset.price) return;
+      const stock = Number(option.dataset.stock);
+      for (const price of document.querySelectorAll<HTMLElement>("[data-variant-price]")) {
+        price.textContent = option.dataset.price;
+      }
+      const compare = document.querySelector<HTMLElement>("[data-variant-compare]");
+      if (compare) {
+        compare.textContent = option.dataset.compare ?? "";
+        compare.hidden = !option.dataset.compare;
+      }
+      const quantity = document.querySelector<HTMLInputElement>("[data-quantity-input]");
+      if (quantity) {
+        quantity.max = String(Math.max(1, Math.min(99, stock)));
+        if (quantity.valueAsNumber > Number(quantity.max)) quantity.value = quantity.max;
+      }
+      for (const button of document.querySelectorAll<HTMLButtonElement>("[data-add-to-cart]")) {
+        button.disabled = option.disabled || stock < 1;
+      }
+    };
+    selector.addEventListener("change", syncVariant);
+    syncVariant();
+  }
   document.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;

@@ -7,6 +7,7 @@ import {
 import { sanitizeHtml } from "@cartbase/security";
 import {
   frameSection,
+  variantSelect,
   paginationLinks,
   productCard,
   sectionHeading,
@@ -614,10 +615,9 @@ export const theme: ThemeDefinition = {
     const product = data.product;
     const mainImage = data.images[0]?.url ?? product.imageUrl;
     const compare = product.compareAtPriceCents && product.compareAtPriceCents > product.priceCents
-      ? `<s>${formatMoney(product.compareAtPriceCents, product.currency)}</s>`
-      : "";
+      ? formatMoney(product.compareAtPriceCents, product.currency) : "";
     const variantOptions = data.variants.length > 0
-      ? `<div class="cc-field"><label for="variant">Option</label><select id="variant" data-variant-select>${data.variants.map((variant) => `<option value="${escapeAttr(variant.id)}"${variant.stock <= 0 ? " disabled" : ""}>${escapeHtml(variant.title)} — ${formatMoney(variant.priceCents, product.currency)}${variant.stock <= 0 ? " (Sold out)" : ""}</option>`).join("")}</select></div>`
+      ? `<div class="cc-field"><label for="variant">Option</label>${variantSelect(data)}</div>`
       : "";
     const breadcrumbs = `<nav class="cc-breadcrumbs" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/products">Shop</a><span>/</span><span>${escapeHtml(product.name)}</span></nav>`;
     return layout(ctx, `<div class="cc-section"><div class="cc-container">
@@ -629,8 +629,8 @@ export const theme: ThemeDefinition = {
     </div>
     <div class="cc-pdp-info">
       <h1>${escapeHtml(product.name)}</h1>
-      <p class="cc-pdp-price">${formatMoney(product.priceCents, product.currency)} ${compare}</p>
-      ${product.inStock ? `<p class="cc-muted" style="font-size:.85rem">In stock${data.variants.length === 0 && data.images.length === 0 ? "" : ""}</p>` : `<p class="cc-error" style="font-size:.85rem">Out of stock</p>`}
+      <p class="cc-pdp-price" aria-live="polite"><span data-variant-price>${formatMoney(product.priceCents, product.currency)}</span> <s data-variant-compare${compare ? "" : " hidden"}>${compare}</s></p>
+      ${product.inStock ? `<p class="cc-muted" style="font-size:.85rem">In stock</p>` : `<p class="cc-error" style="font-size:.85rem">Out of stock</p>`}
       <div class="cc-options">
         ${variantOptions}
         <div class="cc-field"><label for="quantity">Quantity</label><input id="quantity" type="number" min="1" max="99" value="1" data-quantity-input></div>
@@ -641,7 +641,7 @@ export const theme: ThemeDefinition = {
     </div>
   </div>
   <div class="cc-mobile-buybar" data-sticky-product-bar aria-hidden="true">
-    <div class="cc-mobile-buybar-copy"><strong>${escapeHtml(product.name)}</strong><span>${formatMoney(product.priceCents, product.currency)}</span></div>
+    <div class="cc-mobile-buybar-copy"><strong>${escapeHtml(product.name)}</strong><span data-variant-price>${formatMoney(product.priceCents, product.currency)}</span></div>
     <button class="cc-button" type="button" data-add-to-cart data-sticky-add-to-cart data-product-id="${escapeAttr(product.id)}" ${product.inStock ? "" : "disabled"}>Add to cart</button>
   </div>
 </div></div>
@@ -690,7 +690,7 @@ ${data.related.length > 0 ? `<section class="cc-section"><div class="cc-containe
     <a href="/products/${escapeAttr(line.slug)}">${line.imageUrl ? `<img src="${escapeAttr(line.imageUrl)}" alt="${escapeAttr(line.name)}" loading="lazy">` : `<div class="cc-product-placeholder"></div>`}</a>
     <div>
       <h3><a href="/products/${escapeAttr(line.slug)}">${escapeHtml(line.name)}</a></h3>
-      ${line.variantId ? `<p class="cc-muted">Option: ${escapeHtml(line.variantId)}</p>` : ""}
+      ${line.variantTitle ? `<p class="cc-muted">Option: ${escapeHtml(line.variantTitle)}</p>` : ""}
       <p class="cc-muted">${formatMoney(line.unitPriceCents, data.currency)} each</p>
       <div class="cc-qty" style="margin-top:10px">
         <button type="button" data-qty-step="-1" aria-label="Decrease quantity">−</button>

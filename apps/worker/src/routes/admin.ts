@@ -670,12 +670,12 @@ adminRoutes.post("/orders/:id/status", async (c) => {
     const body = parse(z.object({ status: z.string().max(40) }), await readJson(c));
     const status = normalizeOrderStatus(body.status);
     if (!status) throw new HttpError(400, "invalid_status", "Unknown order status.");
-    const previous = await db(c).first<{ status: string }>("SELECT status FROM orders WHERE id = ?", [c.req.param("id")]);
-    if (!previous) throw new HttpError(404, "order_not_found", "Order not found.");
-    const result = await updateOrderStatus(db(c), c.req.param("id"), status);
+    const orderId = c.req.param("id");
+    if (status === "paid") return await recordPayment(c, orderId, "");
+    const result = await updateOrderStatus(db(c), orderId, status);
     if (!result.ok) throw new HttpError(409, "invalid_transition", result.message);
-    await audit(c, "order.status_changed", "order", c.req.param("id"), { status });
-    if (previous.status !== status) {
+    if (result.changed) {
+      await audit(c, "order.status_changed", "order", orderId, { status });
       if (status === "shipped") await queueOrderEmail(c, "order.shipped", c.req.param("id"));
       if (status === "cancelled") await queueOrderEmail(c, "order.cancelled", c.req.param("id"));
     }
@@ -685,21 +685,20 @@ adminRoutes.post("/orders/:id/status", async (c) => {
   }
 });
 
+async function recordPayment(c: Context<AppContext>, orderId: string, note: string) {
+  const result = await confirmManualPayment(db(c), orderId, c.get("adminId"), note || null);
+  if (!result.ok) throw new HttpError(409, "cannot_confirm", result.message);
+  if (result.changed) {
+    await audit(c, "order.payment_confirmed", "order", orderId, { note });
+    await queueOrderEmail(c, "payment.confirmed", orderId);
+  }
+  return c.json({ ok: true });
+}
+
 adminRoutes.post("/orders/:id/confirm-payment", async (c) => {
   try {
     const body = parse(z.object({ note: z.string().max(2000).optional().default("") }), await readJson(c));
-    const previous = await db(c).first<{ payment_status: string }>(
-      "SELECT payment_status FROM orders WHERE id = ?",
-      [c.req.param("id")],
-    );
-    if (!previous) throw new HttpError(404, "order_not_found", "Order not found.");
-    const result = await confirmManualPayment(db(c), c.req.param("id"), c.get("adminId"), body.note || null);
-    if (!result.ok) throw new HttpError(409, "cannot_confirm", result.message);
-    await audit(c, "order.payment_confirmed", "order", c.req.param("id"), { note: body.note });
-    if (previous.payment_status !== "paid") {
-      await queueOrderEmail(c, "payment.confirmed", c.req.param("id"));
-    }
-    return c.json({ ok: true });
+    return await recordPayment(c, c.req.param("id"), body.note);
   } catch (error) {
     return fail(c, error);
   }
@@ -751,11 +750,10 @@ adminRoutes.post("/orders/:id/notes", async (c) => {
 
 adminRoutes.post("/orders/:id/cancel", async (c) => {
   try {
-    const previous = await db(c).first<{ status: string }>("SELECT status FROM orders WHERE id = ?", [c.req.param("id")]);
     const result = await cancelOrderAndRestock(db(c), c.req.param("id"));
     if (!result.ok) throw new HttpError(409, "cannot_cancel", result.message);
-    await audit(c, "order.cancelled", "order", c.req.param("id"));
-    if (previous?.status !== "cancelled") {
+    if (result.changed) {
+      await audit(c, "order.cancelled", "order", c.req.param("id"));
       await queueOrderEmail(c, "order.cancelled", c.req.param("id"));
     }
     return c.json({ ok: true });
@@ -1483,7 +1481,7 @@ adminRoutes.put("/settings", async (c) => {
     for (const [key, value] of Object.entries(body.settings)) {
       if (ALLOWED_SETTINGS.has(key)) filtered[key] = value;
     }
-    await setSettings(db(c), filtered);
+    await setSettings(db(c), filtered, c.env.STORE_CURRENCY);
     await audit(c, "settings.updated", "store_settings", null, { keys: Object.keys(filtered) });
     return c.json({ ok: true });
   } catch (error) {

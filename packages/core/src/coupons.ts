@@ -2,6 +2,7 @@ import type { Database } from "@cartbase/database";
 import type { CouponRow } from "@cartbase/database";
 import { HttpError, newId, nowIso, parseMoneyInput } from "@cartbase/shared";
 import { z } from "zod";
+import { savePricedData } from "./settings";
 
 export const couponInputSchema = z.object({
   code: z.string().trim().min(1).max(60),
@@ -88,7 +89,7 @@ export async function createCoupon(db: Database, input: CouponInput, currency: s
   for (const categoryId of input.categoryIds) {
     statements.push(db.prepare("INSERT OR IGNORE INTO coupon_categories (coupon_id, category_id) VALUES (?, ?)", [id, categoryId]));
   }
-  await db.batch(statements);
+  await savePricedData(db, currency, statements);
   return id;
 }
 
@@ -123,7 +124,7 @@ export async function updateCoupon(db: Database, id: string, input: CouponInput,
   for (const categoryId of input.categoryIds) {
     statements.push(db.prepare("INSERT OR IGNORE INTO coupon_categories (coupon_id, category_id) VALUES (?, ?)", [id, categoryId]));
   }
-  await db.batch(statements);
+  await savePricedData(db, currency, statements);
 }
 
 export async function deleteCoupon(db: Database, id: string): Promise<void> {

@@ -66,6 +66,7 @@ export interface Category {
 }
 
 export interface Order {
+  payment_review?: number;
   id: string;
   order_number: string;
   status: string;
@@ -94,6 +95,7 @@ export interface Order {
 }
 
 export interface OrderItem {
+  variant_title: string | null;
   id: string;
   name: string;
   sku: string | null;
@@ -118,6 +120,7 @@ export interface OrderAddress {
 }
 
 export interface OrderReturnItem {
+  variant_title: string | null;
   id: string;
   return_id: string;
   order_item_id: string;
@@ -161,6 +164,7 @@ export interface Customer {
   notes: string;
   orders_count: number;
   total_spent_cents: number;
+  spend_by_currency: Record<string, number>;
   created_at: string;
 }
 
