@@ -1,0 +1,49 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mlnay-shop",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-10-29",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": [
+      "/api/*",
+      "/webhooks/*",
+      "/media/*",
+      "/sitemap.xml",
+      "/robots.txt",
+      "/setup"
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "*/5 * * * *"
+    ]
+  },
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "APP_ENV": "production",
+    "STORE_NAME": "岚物集 Mlnay Collection",
+    "STORE_CURRENCY": "USD",
+    "STORE_TIMEZONE": "Europe/Berlin"
+  },
+  "d1_databases": [
+    {
+      "migrations_dir": "migrations",
+      "binding": "DB",
+      "database_name": "mlnay-shop",
+      "database_id": "bbc6f9a3-46ce-4a2e-92e8-056b758daaae"
+    }
+  ],
+  "account_id": "c5dc3c6aacebb604813ae6cf75787c4d",
+  "routes": [
+    {
+      "pattern": "shop.mlnay.com",
+      "custom_domain": true
+    }
+  ]
+}
