@@ -31,6 +31,12 @@
     "STORE_CURRENCY": "USD",
     "STORE_TIMEZONE": "Europe/Berlin"
   },
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "mlnay-shop-media"
+    }
+  ],
   "d1_databases": [
     {
       "migrations_dir": "migrations",
