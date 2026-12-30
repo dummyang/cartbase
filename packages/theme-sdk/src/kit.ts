@@ -258,6 +258,8 @@ p { margin: 0 0 1em; }
 .tk-summary { border: 1px solid var(--tk-border); background: var(--tk-surface); padding: 24px; border-radius: var(--tk-radius); position: sticky; top: 100px; }
 .tk-summary-row { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; font-size: .9rem; }
 .tk-summary-row--total { border-top: 1px solid var(--tk-border); margin-top: 10px; padding-top: 14px; font-weight: 600; font-size: 1.02rem; }
+.tk-summary-row[hidden] { display: none; }
+.tk-checkout-status { color: var(--tk-muted); font-size: .85rem; margin: 10px 0 0; }
 .tk-coupon { display: flex; gap: 8px; margin: 14px 0; }
 .tk-coupon input { flex: 1; min-height: 42px; border: 1px solid var(--tk-border); background: var(--tk-surface); color: var(--tk-text); padding: 0 12px; font: inherit; border-radius: var(--tk-radius); }
 .tk-checkout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(290px, .8fr); gap: clamp(26px, 5vw, 60px); align-items: start; }
@@ -901,7 +903,7 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
       return layout(ctx, `<div class="tk-section"><div class="tk-container">
         <h1>Checkout</h1>
         ${data.error ? `<div class="tk-notice tk-notice--error">${escapeHtml(data.error)}</div>` : ""}
-        <form method="post" action="/checkout" class="tk-checkout">
+        <form method="post" action="/checkout" class="tk-checkout" data-checkout-form data-checkout-item-count="${data.cart.lines.reduce((sum, line) => sum + line.quantity, 0)}">
           <div>
             <section class="tk-checkout-section"><h2>Contact</h2>
               <div class="tk-form-grid">
@@ -920,30 +922,22 @@ export function createTheme(config: ThemeKitConfig): ThemeDefinition {
                 <div class="tk-field"><label for="country">Country</label><select id="country" name="country" required>${countries}</select></div>
               </div>
             </section>
-            <section class="tk-checkout-section"><h2>Shipping method</h2><div class="tk-radio-list">${shippingOptions}</div></section>
+            <section class="tk-checkout-section"><h2>Shipping method</h2><div class="tk-radio-list" data-shipping-options data-shipping-radio-class="tk-radio">${shippingOptions || "<p>We don't ship to this country yet. Please choose another country.</p>"}</div><p class="tk-checkout-status" data-checkout-status aria-live="polite" hidden></p></section>
             <section class="tk-checkout-section"><h2>Payment</h2><div class="tk-radio-list">${paymentOptions}</div></section>
             <section class="tk-checkout-section"><h2>Notes</h2>
               <div class="tk-field"><label for="customerNote">Order note (optional)</label><textarea id="customerNote" name="customerNote">${escapeHtml(values.customerNote ?? "")}</textarea></div>
               <input type="hidden" name="couponCode" value="${escapeAttr(data.cart.couponCode ?? "")}">
             </section>
-            <button class="tk-btn tk-btn--block" type="submit">Place order</button>
+            <button class="tk-btn tk-btn--block" type="submit" data-checkout-submit${data.shippingRates.length === 0 ? " disabled" : ""}>Place order</button>
           </div>
           <aside class="tk-summary">
             <h2 style="font-size:1.15rem">Order summary</h2>
             <div class="tk-order-lines">${data.cart.lines.map((line) => `<div class="tk-order-line"><span>${escapeHtml(line.name)} × ${line.quantity}</span><span>${formatMoney(line.totalCents, data.cart.currency)}</span></div>`).join("")}</div>
-            <div class="tk-summary-row" style="margin-top:12px"><span>Subtotal</span><span>${formatMoney(data.cart.subtotalCents, data.cart.currency)}</span></div>
-            ${data.cart.discountCents > 0 ? `<div class="tk-summary-row"><span>Discount</span><span>−${formatMoney(data.cart.discountCents, data.cart.currency)}</span></div>` : ""}
-            <div class="tk-summary-row"><span>Shipping</span><span>${formatMoney(data.cart.shippingCents, data.cart.currency)}</span></div>
-            ${data.cart.taxIncluded
-              ? data.cart.taxCents > 0
-                ? `<div class="tk-summary-row"><span>${escapeHtml(data.cart.taxName ?? "Tax")} (included)</span><span>${formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>`
-                : `<div class="tk-summary-row"><span>Tax</span><span>Included in prices</span></div>`
-              : data.cart.taxPending
-                ? `<div class="tk-summary-row"><span>Tax</span><span>Calculated at checkout</span></div>`
-                : data.cart.taxCents > 0
-                  ? `<div class="tk-summary-row"><span>${escapeHtml(data.cart.taxName ?? "Tax")}</span><span>${formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>`
-                  : ""}
-            <div class="tk-summary-row tk-summary-row--total"><span>Total</span><span>${formatMoney(data.cart.totalCents, data.cart.currency)}</span></div>
+            <div class="tk-summary-row" style="margin-top:12px" data-summary-row><span data-summary-label>Subtotal</span><span data-summary-subtotal>${formatMoney(data.cart.subtotalCents, data.cart.currency)}</span></div>
+            <div class="tk-summary-row" data-summary-row${data.cart.discountCents > 0 ? "" : " hidden"}><span data-summary-label>Discount</span><span data-summary-discount>−${formatMoney(data.cart.discountCents, data.cart.currency)}</span></div>
+            <div class="tk-summary-row" data-summary-row><span data-summary-label>Shipping</span><span data-summary-shipping>${data.shippingRates.length === 0 ? "—" : formatMoney(data.cart.shippingCents, data.cart.currency)}</span></div>
+            <div class="tk-summary-row" data-summary-row${data.cart.taxIncluded || data.cart.taxCents > 0 ? "" : " hidden"}><span data-summary-label>${data.cart.taxIncluded && data.cart.taxCents > 0 ? `${escapeHtml(data.cart.taxName ?? "Tax")} (included)` : data.cart.taxIncluded ? "Tax" : escapeHtml(data.cart.taxName ?? "Tax")}</span><span data-summary-tax>${data.cart.taxIncluded && data.cart.taxCents === 0 ? "Included in prices" : formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>
+            <div class="tk-summary-row tk-summary-row--total" data-summary-row><span data-summary-label>Total</span><span data-summary-total>${data.shippingRates.length === 0 ? "—" : formatMoney(data.cart.totalCents, data.cart.currency)}</span></div>
           </aside>
         </form>
       </div></div>`);

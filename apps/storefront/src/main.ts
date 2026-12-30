@@ -1,5 +1,6 @@
 import "./storefront.css";
 import { CartStore, bindCartButtons, bindCartPage, bindProductGallery, bindStickyProductBar } from "./cart";
+import { bindCheckoutForm } from "./checkout";
 import { bindNewsletterForms } from "./newsletter";
 
 declare global {
@@ -16,3 +17,4 @@ bindCartPage(cart);
 bindProductGallery();
 bindStickyProductBar();
 bindNewsletterForms();
+bindCheckoutForm();
