@@ -130,3 +130,42 @@ Theme rows are upserted from bundled definitions when the admin opens the Themes
 
 The Vitest suite activates several themes and verifies distinct markup plus unchanged catalog data
 after switching. Playwright covers the theme gallery preview modal and the responsive admin layout.
+
+## 9. Checkout refresh hooks
+
+The checkout form is server-rendered, and the storefront script progressively
+enhances it: changing the country, state or shipping method refreshes the
+shipping options, tax and totals from `GET /api/checkout/summary` without a
+page reload. Custom `renderCheckout` implementations must keep these hooks
+(the default theme and the theme kit already emit them):
+
+- `<form data-checkout-form data-checkout-item-count="N">` — N is the total
+  item quantity; if the cart changes in another tab the page reloads instead
+  of showing totals that no longer match the rendered lines.
+- The shipping radio container carries `data-shipping-options` and
+  `data-shipping-radio-class="<radio label class>"`. Options are rebuilt with
+  DOM APIs from the API response (`name="shippingRateId"`, `required`, the
+  selected rate checked). When the country has no shipping options the
+  container shows “We don't ship to this country yet. Please choose another
+  country.” — render the same message server-side when `shippingRates` is
+  empty so the no-JS path is covered too.
+- `<p data-checkout-status aria-live="polite" hidden>` next to the shipping
+  options announces “Updating shipping and taxes…” and refresh failures.
+- The submit button carries `data-checkout-submit`; the script disables it on
+  load if no shipping options are rendered, while a refresh is in flight, and
+  while the selected country is unsupported. Leave it enabled in the server
+  HTML so visitors without JavaScript can still switch to a supported country
+  and submit.
+- Summary rows carry `data-summary-row`, a `data-summary-label` span and a
+  value span named `data-summary-subtotal`, `data-summary-discount`,
+  `data-summary-shipping`, `data-summary-tax` or `data-summary-total`.
+  Discount and tax rows are always rendered and toggled with `hidden`
+  (add a `[hidden] { display: none; }` rule if the row uses flex layout).
+  Tax visibility matches the server render: tax-inclusive stores always
+  show the row (“Included in prices” when the extracted tax is zero),
+  otherwise it shows only when tax is greater than zero. Unsupported
+  countries show “—” for shipping and total rather than a partial total.
+
+Amounts are always calculated by the server; themes and scripts only render
+the formatted strings the API returns. Without JavaScript the form keeps the
+server-rendered values and shipping/tax are re-validated on submit.

@@ -194,6 +194,8 @@ p { margin: 0 0 1em; }
 .cc-summary h2 { font-size: 1.35rem; }
 .cc-summary-row { display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; font-size: .92rem; }
 .cc-summary-row--total { border-top: 1px solid var(--cc-border); margin-top: 12px; padding-top: 16px; font-size: 1.05rem; font-weight: 600; }
+.cc-summary-row[hidden] { display: none; }
+.cc-checkout-status { color: var(--cc-muted); font-size: .85rem; margin: 10px 0 0; }
 .cc-coupon { display: flex; gap: 8px; margin: 16px 0; }
 .cc-coupon input { flex: 1; min-height: 42px; border: 1px solid var(--cc-border); padding: 0 12px; font: inherit; border-radius: var(--cc-radius); }
 .cc-checkout { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(300px, .8fr); gap: clamp(28px, 5vw, 64px); align-items: start; }
@@ -752,7 +754,7 @@ ${data.related.length > 0 ? `<section class="cc-section"><div class="cc-containe
     return layout(ctx, `<div class="cc-section"><div class="cc-container">
   <h1>Checkout</h1>
   ${data.error ? `<div class="cc-notice cc-notice--error">${escapeHtml(data.error)}</div>` : ""}
-  <form method="post" action="/checkout" class="cc-checkout">
+  <form method="post" action="/checkout" class="cc-checkout" data-checkout-form data-checkout-item-count="${data.cart.lines.reduce((sum, line) => sum + line.quantity, 0)}">
     <div>
       <section class="cc-checkout-section">
         <h2>Contact</h2>
@@ -775,7 +777,8 @@ ${data.related.length > 0 ? `<section class="cc-section"><div class="cc-containe
       </section>
       <section class="cc-checkout-section">
         <h2>Shipping method</h2>
-        <div class="cc-radio-list">${shippingOptions}</div>
+        <div class="cc-radio-list" data-shipping-options data-shipping-radio-class="cc-radio">${shippingOptions || "<p>We don't ship to this country yet. Please choose another country.</p>"}</div>
+        <p class="cc-checkout-status" data-checkout-status aria-live="polite" hidden></p>
       </section>
       <section class="cc-checkout-section">
         <h2>Payment</h2>
@@ -786,24 +789,16 @@ ${data.related.length > 0 ? `<section class="cc-section"><div class="cc-containe
         <div class="cc-field"><label for="customerNote">Order note (optional)</label><textarea id="customerNote" name="customerNote">${escapeHtml(v.customerNote ?? "")}</textarea></div>
         <input type="hidden" name="couponCode" value="${escapeAttr(data.cart.couponCode ?? "")}">
       </section>
-      <button class="cc-button cc-button--block" type="submit">Place order</button>
+      <button class="cc-button cc-button--block" type="submit" data-checkout-submit>Place order</button>
     </div>
     <aside class="cc-summary">
       <h2>Order summary</h2>
       <div class="cc-order-lines">${data.cart.lines.map((line) => `<div class="cc-order-line"><span>${escapeHtml(line.name)} × ${line.quantity}</span><span>${formatMoney(line.totalCents, data.cart.currency)}</span></div>`).join("")}</div>
-      <div class="cc-summary-row" style="margin-top:14px"><span>Subtotal</span><span>${formatMoney(data.cart.subtotalCents, data.cart.currency)}</span></div>
-      ${data.cart.discountCents > 0 ? `<div class="cc-summary-row"><span>Discount</span><span>−${formatMoney(data.cart.discountCents, data.cart.currency)}</span></div>` : ""}
-      <div class="cc-summary-row"><span>Shipping</span><span>${formatMoney(data.cart.shippingCents, data.cart.currency)}</span></div>
-      ${data.cart.taxIncluded
-        ? data.cart.taxCents > 0
-          ? `<div class="cc-summary-row"><span>${escapeHtml(data.cart.taxName ?? "Tax")} (included)</span><span>${formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>`
-          : `<div class="cc-summary-row"><span>Tax</span><span>Included in prices</span></div>`
-        : data.cart.taxPending
-          ? `<div class="cc-summary-row"><span>Tax</span><span>Calculated at checkout</span></div>`
-          : data.cart.taxCents > 0
-            ? `<div class="cc-summary-row"><span>${escapeHtml(data.cart.taxName ?? "Tax")}</span><span>${formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>`
-            : ""}
-      <div class="cc-summary-row cc-summary-row--total"><span>Total</span><span>${formatMoney(data.cart.totalCents, data.cart.currency)}</span></div>
+      <div class="cc-summary-row" style="margin-top:14px" data-summary-row><span data-summary-label>Subtotal</span><span data-summary-subtotal>${formatMoney(data.cart.subtotalCents, data.cart.currency)}</span></div>
+      <div class="cc-summary-row" data-summary-row${data.cart.discountCents > 0 ? "" : " hidden"}><span data-summary-label>Discount</span><span data-summary-discount>−${formatMoney(data.cart.discountCents, data.cart.currency)}</span></div>
+      <div class="cc-summary-row" data-summary-row><span data-summary-label>Shipping</span><span data-summary-shipping>${data.shippingRates.length === 0 ? "—" : formatMoney(data.cart.shippingCents, data.cart.currency)}</span></div>
+      <div class="cc-summary-row" data-summary-row${data.cart.taxIncluded || data.cart.taxCents > 0 ? "" : " hidden"}><span data-summary-label>${data.cart.taxIncluded && data.cart.taxCents > 0 ? `${escapeHtml(data.cart.taxName ?? "Tax")} (included)` : data.cart.taxIncluded ? "Tax" : escapeHtml(data.cart.taxName ?? "Tax")}</span><span data-summary-tax>${data.cart.taxIncluded && data.cart.taxCents === 0 ? "Included in prices" : formatMoney(data.cart.taxCents, data.cart.currency)}</span></div>
+      <div class="cc-summary-row cc-summary-row--total" data-summary-row><span data-summary-label>Total</span><span data-summary-total>${data.shippingRates.length === 0 ? "—" : formatMoney(data.cart.totalCents, data.cart.currency)}</span></div>
       <p class="cc-muted" style="font-size:.78rem;margin-top:14px">Your order will be created and stock reserved only after you place it.</p>
     </aside>
   </form>

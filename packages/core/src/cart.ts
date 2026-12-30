@@ -82,6 +82,15 @@ function currencyMismatch(): HttpError {
   return new HttpError(409, "currency_mismatch", "The cart and product prices must match the store currency. Please contact the store.");
 }
 
+export async function findCartByToken(
+  db: Database,
+  token: string | null,
+): Promise<CartRow | null> {
+  if (!token) return null;
+  const tokenHash = await hashToken(token);
+  return db.first<CartRow>("SELECT * FROM carts WHERE token = ?", [tokenHash]);
+}
+
 export async function getOrCreateCart(
   db: Database,
   token: string | null,
